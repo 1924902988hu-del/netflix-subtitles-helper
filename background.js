@@ -334,11 +334,15 @@ async function translateViaGemini(text, context, settings) {
     10000
   );
 
-  // Older or non-thinking Gemini models may reject thinkingConfig; retry once without it
+  // Gemini 2.5 Pro disallows thinkingBudget: 0 (min 128); older models disallow thinkingConfig altogether
   if (res.status === 400) {
     const errText = await res.text();
     if (errText.includes("thinkingConfig") || errText.includes("thinkingBudget")) {
-      delete body.generationConfig.thinkingConfig;
+      if (model.includes("2.5-pro")) {
+        body.generationConfig.thinkingConfig = { thinkingBudget: 128 };
+      } else {
+        delete body.generationConfig.thinkingConfig;
+      }
       res = await fetchWithTimeout(
         url,
         {
@@ -348,6 +352,18 @@ async function translateViaGemini(text, context, settings) {
         },
         10000
       );
+      if (res.status === 400 && body.generationConfig.thinkingConfig) {
+        delete body.generationConfig.thinkingConfig;
+        res = await fetchWithTimeout(
+          url,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body)
+          },
+          10000
+        );
+      }
     } else {
       throw new Error(`Gemini HTTP 400: ${errText.slice(0, 180)}`);
     }
@@ -465,9 +481,24 @@ async function translateViaOpenAICompatible(text, context, settings) {
   let body = {
     model,
     temperature: 0.3,
-    max_tokens: 220,
+    max_tokens: 200,
     messages
   };
+
+  const lowerModel = model.toLowerCase();
+  // Speed optimization: route OpenRouter to highest-throughput provider & disable slow CoT thinking on Qwen3
+  if (settings.provider === "openrouter" || baseUrl.includes("openrouter.ai")) {
+    body.provider = { sort: "throughput" };
+  }
+  if (
+    lowerModel.includes("qwen3") &&
+    ["qwen", "siliconflow", "ollama", "custom"].includes(settings.provider)
+  ) {
+    body.enable_thinking = false;
+    if (settings.provider === "ollama") {
+      body.think = false;
+    }
+  }
 
   let res = await fetchWithTimeout(
     endpoint,
@@ -479,13 +510,19 @@ async function translateViaOpenAICompatible(text, context, settings) {
     12000
   );
 
-  // Compatibility retry for newer reasoning models that require max_completion_tokens or disallow temperature
-  if (res.status === 400) {
+  // Compatibility retry if endpoint rejects optional speed/thinking parameters, max_tokens, or temperature
+  if (res.status === 400 || res.status === 422) {
     const errText = await res.text();
-    if (errText.includes("max_completion_tokens") || errText.includes("temperature")) {
+    if (
+      errText.includes("max_completion_tokens") ||
+      errText.includes("temperature") ||
+      errText.includes("enable_thinking") ||
+      errText.includes("think") ||
+      errText.includes("provider")
+    ) {
       body = {
         model,
-        max_completion_tokens: 300,
+        max_completion_tokens: 260,
         messages
       };
       res = await fetchWithTimeout(
@@ -498,7 +535,7 @@ async function translateViaOpenAICompatible(text, context, settings) {
         12000
       );
     } else {
-      throw new Error(`API HTTP 400: ${errText.slice(0, 180)}`);
+      throw new Error(`API HTTP ${res.status}: ${errText.slice(0, 180)}`);
     }
   }
 
@@ -529,6 +566,21 @@ async function translateViaGoogleFree(text, settings) {
 }
 
 // ---------------- Live Model List Fetching ----------------
+
+function scoreModelForRealtime(id) {
+  const s = String(id).toLowerCase();
+  let score = 0;
+  if (/(reasoner|[-_/]r1\b|qwq|\bo1\b|\bo3\b|\bo4\b|thinking)/.test(s)) score -= 60;
+  if (/(flash|haiku|mini|nano|instant|turbo|fast|lite)/.test(s)) score += 35;
+  if (/(7b|8b|9b|14b|deepseek-chat|deepseek-v3)/.test(s)) score += 20;
+  if (/(2\.5|4-5|4\.1|3\.3|v3)/.test(s)) score += 10;
+  if (/preview|exp/.test(s)) score -= 3;
+  return score;
+}
+
+function sortModelsForRealtime(models) {
+  return Array.from(new Set(models)).sort((a, b) => scoreModelForRealtime(b) - scoreModelForRealtime(a) || a.localeCompare(b));
+}
 
 async function fetchAvailableModels(settingsInput) {
   const settings = { ...DEFAULT_SETTINGS, ...(settingsInput || {}) };
@@ -568,7 +620,7 @@ async function fetchAvailableModels(settingsInput) {
           (id.includes("preview") ? 2 : 0);
         return score(b) - score(a) || a.localeCompare(b);
       });
-      return { ok: true, models: Array.from(new Set(models)) };
+      return { ok: true, models: sortModelsForRealtime(models) };
     }
 
     if (provider === "anthropic") {
@@ -591,7 +643,7 @@ async function fetchAvailableModels(settingsInput) {
       }
       const data = await res.json();
       const models = (data?.data || []).map((m) => m?.id).filter(Boolean);
-      return { ok: true, models: Array.from(new Set(models)) };
+      return { ok: true, models: sortModelsForRealtime(models) };
     }
 
     // Ollama native /api/tags attempt first (returns exact pulled local models)
@@ -604,7 +656,7 @@ async function fetchAvailableModels(settingsInput) {
           const tagData = await tagRes.json();
           const tagModels = (tagData?.models || []).map((m) => m?.name || m?.model).filter(Boolean);
           if (tagModels.length > 0) {
-            return { ok: true, models: Array.from(new Set(tagModels)) };
+            return { ok: true, models: sortModelsForRealtime(tagModels) };
           }
         }
       } catch (_) {
@@ -628,7 +680,7 @@ async function fetchAvailableModels(settingsInput) {
       .map((m) => (typeof m === "string" ? m : m?.id || m?.name || ""))
       .filter((id) => id && !NON_CHAT_MODEL_RE.test(id));
 
-    return { ok: true, models: Array.from(new Set(models)) };
+    return { ok: true, models: sortModelsForRealtime(models) };
   } catch (err) {
     const isLocal = provider === "ollama" || provider === "lmstudio";
     const fallbackMsg =

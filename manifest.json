@@ -2,13 +2,25 @@
   "manifest_version": 3,
   "default_locale": "en",
   "name": "__MSG_extName__",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "__MSG_extDesc__",
   "permissions": [
-    "storage"
+    "storage",
+    "activeTab",
+    "declarativeNetRequestWithHostAccess"
   ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "local_ai_cors",
+        "enabled": true,
+        "path": "rules_local_cors.json"
+      }
+    ]
+  },
   "host_permissions": [
     "https://www.netflix.com/*",
+    "https://*.netflix.com/*",
     "https://generativelanguage.googleapis.com/*",
     "https://api.anthropic.com/*",
     "https://openrouter.ai/*",
@@ -30,7 +42,8 @@
   "content_scripts": [
     {
       "matches": [
-        "https://www.netflix.com/*"
+        "https://www.netflix.com/*",
+        "https://*.netflix.com/*"
       ],
       "js": [
         "zip-utils.js",

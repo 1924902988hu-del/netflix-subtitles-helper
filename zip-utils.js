@@ -148,17 +148,47 @@
 
       const flags = view.getUint16(ptr + 8, true);
       const method = view.getUint16(ptr + 10, true);
-      const compressedSize = view.getUint32(ptr + 20, true);
-      const uncompressedSize = view.getUint32(ptr + 24, true);
+      let compressedSize = view.getUint32(ptr + 20, true);
+      let uncompressedSize = view.getUint32(ptr + 24, true);
       const fileNameLen = view.getUint16(ptr + 28, true);
       const extraLen = view.getUint16(ptr + 30, true);
       const commentLen = view.getUint16(ptr + 32, true);
-      const localHeaderOffset = view.getUint32(ptr + 42, true);
+      let localHeaderOffset = view.getUint32(ptr + 42, true);
 
       const nameStart = ptr + 46;
       const nameBytes = bytes.subarray(nameStart, nameStart + fileNameLen);
       const isUtf8 = (flags & 0x0800) !== 0;
       const fullPath = decodeZipFileName(nameBytes, isUtf8).replace(/\\/g, "/");
+
+      // Parse ZIP64 extra field (0x0001) when standard 32-bit fields hold 0xffffffff
+      if (
+        extraLen >= 4 &&
+        (uncompressedSize === 0xffffffff || compressedSize === 0xffffffff || localHeaderOffset === 0xffffffff)
+      ) {
+        let ep = nameStart + fileNameLen;
+        const eEnd = ep + extraLen;
+        while (ep + 4 <= eEnd && ep + 4 <= bytes.byteLength) {
+          const headerId = view.getUint16(ep, true);
+          const dataSize = view.getUint16(ep + 2, true);
+          let dp = ep + 4;
+          if (headerId === 0x0001) {
+            if (uncompressedSize === 0xffffffff && dp + 8 <= ep + 4 + dataSize) {
+              uncompressedSize = Number(view.getBigUint64(dp, true));
+              dp += 8;
+            }
+            if (compressedSize === 0xffffffff && dp + 8 <= ep + 4 + dataSize) {
+              compressedSize = Number(view.getBigUint64(dp, true));
+              dp += 8;
+            }
+            if (localHeaderOffset === 0xffffffff && dp + 8 <= ep + 4 + dataSize) {
+              localHeaderOffset = Number(view.getBigUint64(dp, true));
+            }
+            break;
+          }
+          ep += 4 + dataSize;
+        }
+      }
+
       ptr = nameStart + fileNameLen + extraLen + commentLen;
 
       // Skip directories, macOS resource forks, hidden files, and non-subtitle files
@@ -172,8 +202,8 @@
       if ((flags & 0x0001) !== 0) continue;
       // Only Stored (0) and Deflate (8) are standard in subtitle ZIPs
       if (method !== 0 && method !== 8) continue;
-      // Sanity bound: skip absurdly huge files (> 30MB uncompressed)
-      if (uncompressedSize > 30 * 1024 * 1024 || uncompressedSize === 0) continue;
+      // Sanity bound: skip absurdly huge files (> 80MB uncompressed)
+      if (uncompressedSize > 80 * 1024 * 1024 || uncompressedSize === 0) continue;
 
       rawEntries.push({
         fullPath,

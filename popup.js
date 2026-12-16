@@ -366,6 +366,17 @@ function updateTargetLangUI() {
   $("customLangField").classList.toggle("hidden", !isCustom);
 }
 
+function formatModelOptionLabel(modelId) {
+  const s = String(modelId).toLowerCase();
+  if (/(reasoner|[-_/]r1\b|qwq|\bo1\b|\bo3\b|\bo4\b|thinking)/.test(s)) {
+    return `🐢 ${modelId} (${t("推理模型·较慢", "Reasoning·Slow")})`;
+  }
+  if (/(flash|haiku|mini|nano|instant|turbo|fast|lite|7b|8b)/.test(s)) {
+    return `⚡ ${modelId}`;
+  }
+  return modelId;
+}
+
 function populateModelChoices(provider, fetchedModels = []) {
   const preset = PRESETS[provider] || PRESETS.custom;
   const datalist = $("modelDatalist");
@@ -387,15 +398,15 @@ function populateModelChoices(provider, fetchedModels = []) {
     const placeholderOpt = document.createElement("option");
     placeholderOpt.value = "";
     placeholderOpt.textContent = t(
-      `📋 从已拉取的 ${fetchedModels.length} 个模型中点选...`,
-      `📋 Pick from ${fetchedModels.length} fetched models...`
+      `📋 从 ${fetchedModels.length} 个模型中点选（⚡极速推荐排最前）...`,
+      `📋 Pick from ${fetchedModels.length} models (⚡ fast live-ready first)...`
     );
     selectEl.appendChild(placeholderOpt);
 
     fetchedModels.forEach((m) => {
       const opt = document.createElement("option");
       opt.value = m;
-      opt.textContent = m;
+      opt.textContent = formatModelOptionLabel(m);
       if (m === $("model").value.trim()) opt.selected = true;
       selectEl.appendChild(opt);
     });
@@ -496,7 +507,7 @@ async function saveSettings(silent = false) {
 async function getActiveNetflixTab() {
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
   const tab = tabs[0];
-  if (!tab || !tab.id || !tab.url || !tab.url.startsWith("https://www.netflix.com/")) {
+  if (!tab || !tab.id || !tab.url || !/^https:\/\/([a-z0-9-]+\.)?netflix\.com\//i.test(tab.url)) {
     return null;
   }
   return tab;
@@ -603,7 +614,13 @@ function renderCompareList() {
 
     const right = document.createElement("span");
     right.className = "compare-ms";
-    right.textContent = `${item.ms}ms`;
+    const speedTag =
+      item.ms <= 750
+        ? t("🟢 极速跟得上", "🟢 Live-ready")
+        : item.ms <= 1400
+          ? t("🟡 适中", "🟡 Moderate")
+          : t("🔴 偏慢易滞后", "🔴 Slow");
+    right.textContent = `${speedTag} · ${item.ms}ms`;
 
     meta.appendChild(left);
     meta.appendChild(right);
@@ -660,7 +677,9 @@ async function init() {
 $("uiLangBtn").addEventListener("click", async () => {
   currentUiLang = currentUiLang === "zh" ? "en" : "zh";
   uiLangSetting = currentUiLang;
+  showAiStatus("", "");
   applyUiLanguage();
+  renderCompareList();
   await chrome.storage.local.set({ uiLang: uiLangSetting });
 });
 
@@ -778,11 +797,20 @@ document.querySelectorAll(".btn-chip").forEach((btn) => {
   });
 });
 
+let autoSaveTimer = null;
+function scheduleAutoSave() {
+  clearTimeout(autoSaveTimer);
+  autoSaveTimer = setTimeout(() => saveSettings(true), 180);
+}
+
 $("targetLang").addEventListener("change", () => {
   updateTargetLangUI();
   saveSettings(true);
 });
-$("customTargetLang").addEventListener("change", () => saveSettings(true));
+$("customTargetLang").addEventListener("input", scheduleAutoSave);
+$("apiKey").addEventListener("input", scheduleAutoSave);
+$("model").addEventListener("input", scheduleAutoSave);
+$("apiBaseUrl").addEventListener("input", scheduleAutoSave);
 $("styleHint").addEventListener("change", () => saveSettings(true));
 
 $("provider").addEventListener("change", (e) => {

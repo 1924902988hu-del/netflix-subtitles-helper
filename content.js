@@ -51,6 +51,8 @@
   let timedTextObserver = null;
   let rootObserver = null;
   let observedTimedTextEl = null;
+  let hasSeenNativeCue = false;
+  let noSourceHintTimer = null;
 
   function isZhUi() {
     if (settings.uiLang === "zh") return true;
@@ -312,6 +314,7 @@
   function openZipModal() {
     if (!zipSubtitleEntries.length) return;
     ensureOverlay();
+    dropHintEl?.classList.remove("nf-ai-drop-show");
     const container = getMountContainer();
     if (!container) return;
 
@@ -752,13 +755,29 @@
     clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => {
       if (!observedTimedTextEl || !document.contains(observedTimedTextEl)) return;
+      const text = extractNativeSubtitleText(observedTimedTextEl);
+      if (text) hasSeenNativeCue = true;
       if (settings.mode === "local") {
         syncLocalSubtitleNow();
       } else {
-        const text = extractNativeSubtitleText(observedTimedTextEl);
         handleAiSubtitleChange(text);
       }
-    }, 55);
+    }, 12);
+  }
+
+  function armNoSourceSubtitleHint() {
+    clearTimeout(noSourceHintTimer);
+    if (!settings.enabled || settings.mode !== "ai" || !isWatchPage() || hasSeenNativeCue) return;
+    noSourceHintTimer = setTimeout(() => {
+      if (settings.enabled && settings.mode === "ai" && isWatchPage() && !hasSeenNativeCue) {
+        showToast(
+          t(
+            "💡 AI 翻译已就绪：请在 Netflix 右下角开启任一原文字幕（如 English）",
+            "💡 AI Mode ON: Enable a source subtitle (e.g. English) in Netflix's menu"
+          )
+        );
+      }
+    }, 4500);
   }
 
   function attachTimedTextObserver(el) {
@@ -777,6 +796,7 @@
       characterData: true
     });
     scheduleSubtitleRead();
+    armNoSourceSubtitleHint();
   }
 
   // ---------------- Drag-and-Drop (.srt / .ass / .vtt / .zip) Directly onto Netflix ----------------
