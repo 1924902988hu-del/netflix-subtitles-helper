@@ -1,9 +1,9 @@
 {
   "extName": {
-    "message": "Netflix 字幕助手（外挂 SRT/ASS/ZIP + 全模型多语种 AI 翻译）"
+    "message": "Netflix 字幕助手（外挂 SRT/ASS/ZIP + AI 整片预译）"
   },
   "extDesc": {
-    "message": "支持把 .srt/.ass/.vtt 或整个 .zip 字幕包直接拖入 Netflix 画面并实时对轴；也可任选全球或本地 AI 模型实时意译为 14+ 种语言。"
+    "message": "支持将 .srt/.ass/.vtt 或 .zip 字幕包直接拖入 Netflix 画面，或任选全球/本地 AI 模型提前批量翻译整部影片，自带角色译名锁定、持久缓存与全屏悬浮坞。"
   },
   "extTitle": {
     "message": "Netflix 字幕助手"

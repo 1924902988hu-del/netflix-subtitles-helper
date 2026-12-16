@@ -1,9 +1,9 @@
 {
   "extName": {
-    "message": "Netflix Subtitles Helper (Local SRT/ASS/ZIP & Multi-Model AI)"
+    "message": "Netflix Subtitles Helper (Local SRT/ASS/ZIP & Full-Movie AI)"
   },
   "extDesc": {
-    "message": "Mount local .srt/.ass/.vtt/.zip subtitles on Netflix with drag-and-drop & timeline sync, or translate to 14+ languages via any AI model."
+    "message": "Drop .srt/.ass/.vtt/.zip subtitles onto Netflix or pre-translate whole movies in 14+ languages with persistent cache, glossary lock & fullscreen dock."
   },
   "extTitle": {
     "message": "Netflix Subtitles Helper"
