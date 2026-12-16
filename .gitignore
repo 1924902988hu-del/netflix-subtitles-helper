@@ -9,7 +9,8 @@ subtitles/
 *.ssa
 *.vtt
 
-# Packaged builds & secrets
+# Packaged builds, Chrome unpacked metadata & secrets
+_metadata/
 *.zip
 *.crx
 *.pem
