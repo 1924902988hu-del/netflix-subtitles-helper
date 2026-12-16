@@ -1,0 +1,17 @@
+# macOS / OS files
+.DS_Store
+Thumbs.db
+
+# Local subtitle files (excluded to avoid committing copyrighted movie subtitles)
+subtitles/
+*.srt
+*.ass
+*.ssa
+*.vtt
+
+# Packaged builds & secrets
+*.zip
+*.crx
+*.pem
+.env
+.env.*

@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Netflix 中文字幕助手</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <span class="badge">中字</span>
+        <div>
+          <h1>Netflix 中文字幕助手</h1>
+          <p class="sub">看片按 <kbd>Option+T</kbd> 随时开关</p>
+        </div>
+      </div>
+      <label class="switch" title="开启或暂停中文字幕">
+        <input type="checkbox" id="enabled" />
+        <span class="slider"></span>
+      </label>
+    </header>
+
+    <!-- Mode Switcher -->
+    <div class="mode-tabs">
+      <button type="button" class="mode-tab active" data-mode="local">📄 外挂精校字幕（推荐）</button>
+      <button type="button" class="mode-tab" data-mode="ai">🤖 AI 实时翻译</button>
+    </div>
+
+    <!-- Mode 1: Local Subtitle File -->
+    <section class="card" id="panel-local">
+      <div class="section-title">导入网上下载的中文字幕</div>
+
+      <input type="file" id="subFileInput" accept=".srt,.ass,.ssa,.vtt" class="hidden" />
+      <button type="button" id="pickFileBtn" class="btn btn-primary btn-full">
+        📂 选择本地字幕文件（.srt / .ass / .vtt）
+      </button>
+      <p class="tip-center">💡 更省事：直接把字幕文件<b>拖进 Netflix 电影画面里</b>松手即可！</p>
+
+      <div id="localStatus" class="local-status">未加载字幕（请先打开 Netflix 电影播放页）</div>
+
+      <div class="offset-box">
+        <div class="range-header">
+          <span>⏱ 时间轴微调（对不齐时点这里）</span>
+          <span id="offsetVal" class="offset-val">0.0 秒</span>
+        </div>
+        <div class="offset-btns">
+          <button type="button" class="btn-chip" data-delta="2">提前 2s</button>
+          <button type="button" class="btn-chip" data-delta="0.5">提前 0.5s</button>
+          <button type="button" class="btn-chip btn-chip-reset" data-delta="reset">归零</button>
+          <button type="button" class="btn-chip" data-delta="-0.5">延后 0.5s</button>
+          <button type="button" class="btn-chip" data-delta="-2">延后 2s</button>
+        </div>
+        <p class="tip-small">看片快捷键：按 <kbd>G</kbd> 提前 0.5秒，按 <kbd>H</kbd> 延后 0.5秒（配 <kbd>Shift</kbd> 微调 0.1秒）</p>
+      </div>
+
+      <div class="sites-row">
+        <span class="sites-label">常用字幕站：</span>
+        <a href="https://subhd.tv" target="_blank" class="site-link">SubHD</a>
+        <a href="https://assrt.net" target="_blank" class="site-link">伪射手网</a>
+        <a href="https://zimuku.org" target="_blank" class="site-link">字幕库</a>
+        <button type="button" id="clearLocalBtn" class="link-btn ml-auto hidden">移除字幕</button>
+      </div>
+    </section>
+
+    <!-- Mode 2: AI Real-Time Translation -->
+    <section class="card hidden" id="panel-ai">
+      <div class="section-title">找不到现成字幕时 · AI 实时意译</div>
+
+      <div class="field">
+        <label for="provider">服务商预设</label>
+        <select id="provider">
+          <option value="gemini">Google Gemini（极速推荐）</option>
+          <option value="deepseek">DeepSeek（中文台词极地道）</option>
+          <option value="openai">OpenAI（GPT-4o-mini）</option>
+          <option value="custom">自定义 OpenAI 兼容接口</option>
+          <option value="google_free">免 Key 免费机翻（临时备用）</option>
+        </select>
+      </div>
+
+      <div id="api-fields">
+        <div class="field">
+          <label for="apiKey">API Key <span class="hint">仅存本机浏览器</span></label>
+          <div class="key-row">
+            <input type="password" id="apiKey" placeholder="粘贴你的 API Key..." autocomplete="off" />
+            <button type="button" id="toggleKey" class="icon-btn" title="显示/隐藏 Key">👁</button>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="field">
+            <label for="model">模型名称</label>
+            <input type="text" id="model" placeholder="如 gemini-2.5-flash" />
+          </div>
+          <div class="field">
+            <label for="styleHint">台词风格</label>
+            <select id="styleHint">
+              <option value="natural">电影口语意译</option>
+              <option value="concise">简短精炼</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field" id="baseUrlField">
+          <label for="apiBaseUrl">接口地址 (Base URL)</label>
+          <input type="text" id="apiBaseUrl" placeholder="https://api.openai.com/v1" />
+        </div>
+
+        <label class="check-row">
+          <input type="checkbox" id="fallbackToGoogle" />
+          <span>AI 超时时自动用免费翻译兜底</span>
+        </label>
+      </div>
+
+      <div class="actions-row">
+        <button type="button" id="saveBtn" class="btn btn-primary">保存设置</button>
+        <button type="button" id="testBtn" class="btn btn-secondary">测试翻译</button>
+      </div>
+      <div id="statusBox" class="status-box hidden"></div>
+    </section>
+
+    <!-- Shared Visual Settings -->
+    <section class="card">
+      <div class="section-title">字幕外观</div>
+
+      <div class="grid-2">
+        <div class="field">
+          <label for="displayMode">显示模式</label>
+          <select id="displayMode">
+            <option value="zh_only">仅看中文字幕</option>
+            <option value="bilingual">中英双语对照</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>中文字色</label>
+          <div class="color-picks" id="colorPicks">
+            <button type="button" class="color-dot" data-color="#FFFFFF" style="background:#FFFFFF" title="影院纯白"></button>
+            <button type="button" class="color-dot" data-color="#FFE566" style="background:#FFE566" title="经典暖黄"></button>
+            <button type="button" class="color-dot" data-color="#BAE6FD" style="background:#BAE6FD" title="柔和冰蓝"></button>
+          </div>
+        </div>
+      </div>
+
+      <div class="field">
+        <div class="range-header">
+          <label for="fontSize">中文字号</label>
+          <span id="fontSizeVal">30px</span>
+        </div>
+        <input type="range" id="fontSize" min="18" max="46" step="1" />
+      </div>
+
+      <div class="field">
+        <div class="range-header">
+          <label for="bottomOffset">字幕距底部高度</label>
+          <span id="bottomOffsetVal">10%</span>
+        </div>
+        <input type="range" id="bottomOffset" min="4" max="26" step="1" />
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>支持全屏播放 · 自动识别 GBK/UTF-8 不乱码</span>
+      <button type="button" id="clearCacheBtn" class="link-btn">清AI缓存</button>
+    </footer>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
