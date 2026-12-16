@@ -1,18 +1,20 @@
-// Netflix Subtitles Helper v2.0 - Content Script
-// Mode 1: Mount local .srt / .ass / .ssa / .vtt or .zip archive directly onto Netflix video
-//         with drag-and-drop, in-player ZIP subtitle selector, and G/H timeline sync.
-// Mode 2: Real-time context-aware AI translation across 13+ model providers & 14+ target languages.
+// Netflix Subtitles Helper v2.1 - Content Script
+// - Mode 1 (Local): Mount .srt / .ass / .ssa / .vtt or .zip archives directly onto Netflix with G/H sync.
+// - Mode 2 (AI): Auto-captures Netflix's full-movie TTML/WebVTT subtitle track (or translates any loaded subtitle)
+//   via playhead-first concurrent batch pre-translation -> 0ms playback latency even on heavy flagship models,
+//   with live fallback & one-click bilingual .SRT export.
 
 (() => {
   const DEFAULT_SETTINGS = {
     enabled: true,
     mode: "local", // local | ai
+    preTranslateMovie: true,
     uiLang: "auto", // auto | zh | en
     targetLang: "zh-CN",
     customTargetLang: "",
     provider: "gemini",
     apiKey: "",
-    apiBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    apiBaseUrl: "",
     model: "gemini-2.5-flash",
     displayMode: "zh_only", // zh_only (target_only) | bilingual
     fontSize: 30,
@@ -30,20 +32,38 @@
   let zhLineEl = null;
   let enLineEl = null;
   let toastEl = null;
+  let batchPillEl = null;
+  let batchPillTextEl = null;
+  let batchPillFillEl = null;
   let dropHintEl = null;
   let zipBackdropEl = null;
   let toastTimer = null;
+  let pillHideTimer = null;
 
   // Local subtitle & ZIP archive state
   let localCues = []; // [{ start, end, text }]
   let localFileName = "";
   let zipArchiveName = "";
-  let zipSubtitleEntries = []; // [{ fileName, fullPath, size, tags, content }]
+  let zipSubtitleEntries = [];
   let activeZipIndex = -1;
   let localSyncTimer = null;
   let lastLocalCueText = "";
 
-  // AI subtitle state
+  // Whole-movie AI batch pre-translation state
+  let capturedSourceCues = []; // Raw cues captured from Netflix TTML/WebVTT: [{ start, end, text }]
+  let capturedTrackLang = "";
+  let capturedTrackPath = "";
+  let aiTrackCues = []; // [{ index, start, end, srcText, translatedText, state: 'pending'|'inflight'|'done' }]
+  let aiTrackSourceLabel = ""; // 'netflix' | fileName
+  let aiBatchSignature = "";
+  let aiBatchJobId = 0;
+  let aiBatchRunning = false;
+  let aiBatchDoneCount = 0;
+  let aiBatchLastError = "";
+  let aiTrackSyncTimer = null;
+  let lastAiTrackCueKey = "";
+
+  // Live single-line AI fallback state (used before full track is captured or while current cue is still pending)
   let currentSourceText = "";
   let currentRequestId = 0;
   let debounceTimer = null;
@@ -68,8 +88,6 @@
     return location.pathname.startsWith("/watch/");
   }
 
-  // Smart target-script check: prevents translating when native subtitle is already in the target script,
-  // while ensuring Japanese Kanji lines (with Kana) still get translated into Chinese and vice versa.
   function isAlreadyInTargetLang(str) {
     const cleaned = str.replace(/[\s\d\p{P}\p{S}]/gu, "");
     if (!cleaned) return false;
@@ -83,28 +101,15 @@
       const han = (cleaned.match(/[\u4e00-\u9fff]/g) || []).length;
       return han / cleaned.length >= 0.55;
     }
-    if (target === "ja") {
-      return hasKana;
-    }
-    if (target === "ko") {
-      return hasHangul;
-    }
-    if (target === "ru") {
-      const cyr = (cleaned.match(/[\u0400-\u04ff]/g) || []).length;
-      return cyr / cleaned.length >= 0.55;
-    }
-    if (target === "ar") {
-      const arab = (cleaned.match(/[\u0600-\u06ff]/g) || []).length;
-      return arab / cleaned.length >= 0.55;
-    }
-    if (target === "th") {
-      const thai = (cleaned.match(/[\u0e00-\u0e7f]/g) || []).length;
-      return thai / cleaned.length >= 0.55;
-    }
+    if (target === "ja") return hasKana;
+    if (target === "ko") return hasHangul;
+    if (target === "ru") return ((cleaned.match(/[\u0400-\u04ff]/g) || []).length / cleaned.length) >= 0.55;
+    if (target === "ar") return ((cleaned.match(/[\u0600-\u06ff]/g) || []).length / cleaned.length) >= 0.55;
+    if (target === "th") return ((cleaned.match(/[\u0e00-\u0e7f]/g) || []).length / cleaned.length) >= 0.55;
     return false;
   }
 
-  // ---------------- Subtitle File Decoder & Parsers (.srt / .vtt / .ass / .ssa) ----------------
+  // ---------------- Subtitle Decoders & Parsers (.srt / .vtt / .ass / .ssa / Netflix TTML XML) ----------------
 
   function decodeSubtitleBuffer(buffer) {
     if (window.NFSubZipUtils?.decodeSubtitleBuffer) {
@@ -118,30 +123,110 @@
     }
   }
 
-  function parseTimestampToSec(ts) {
-    const clean = ts.trim().replace(",", ".");
-    const parts = clean.split(":").map(Number);
-    if (parts.some((n) => Number.isNaN(n))) return NaN;
-    if (parts.length === 3) {
-      return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  function decodeXmlEntities(str) {
+    return str
+      .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+      .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+      .replace(/&quot;/g, '"')
+      .replace(/&apos;/g, "'")
+      .replace(/&#39;/g, "'")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&nbsp;/g, " ")
+      .replace(/&amp;/g, "&");
+  }
+
+  function parseTimestampToSec(ts, tickRate = 10000000, frameRate = 24) {
+    if (!ts) return NaN;
+    const clean = ts.trim();
+    if (/^\d+t$/i.test(clean)) {
+      return Number(clean.slice(0, -1)) / tickRate;
     }
-    if (parts.length === 2) {
-      return parts[0] * 60 + parts[1];
+    if (/^\d+(\.\d+)?ms$/i.test(clean)) {
+      return Number(clean.slice(0, -2)) / 1000;
     }
+    if (/^\d+(\.\d+)?s$/i.test(clean)) {
+      return Number(clean.slice(0, -1));
+    }
+    const norm = clean.replace(",", ".");
+    const parts = norm.split(":");
+    if (parts.length === 4) {
+      const [h, m, s, f] = parts.map(Number);
+      if ([h, m, s, f].some(Number.isNaN)) return NaN;
+      return h * 3600 + m * 60 + s + f / frameRate;
+    }
+    const nums = parts.map(Number);
+    if (nums.some(Number.isNaN)) return NaN;
+    if (nums.length === 3) return nums[0] * 3600 + nums[1] * 60 + nums[2];
+    if (nums.length === 2) return nums[0] * 60 + nums[1];
     return NaN;
   }
 
   function cleanCueText(raw) {
-    return raw
-      .replace(/^\uFEFF/, "")
-      .replace(/\\N|\\n/g, "\n")
-      .replace(/\\h/g, " ")
-      .replace(/\{[^}]*\}/g, "")
-      .replace(/<[^>]+>/g, "")
+    return decodeXmlEntities(
+      raw
+        .replace(/^\uFEFF/, "")
+        .replace(/<br\s*\/?>/gi, "\n")
+        .replace(/\\N|\\n/g, "\n")
+        .replace(/\\h/g, " ")
+        .replace(/\{[^}]*\}/g, "")
+        .replace(/<[^>]+>/g, "")
+    )
       .replace(/[ \t]+\n/g, "\n")
       .replace(/\n[ \t]+/g, "\n")
       .replace(/\n{3,}/g, "\n")
       .trim();
+  }
+
+  function parseNetflixTtml(xmlContent) {
+    const tickMatch = xmlContent.match(/\btickRate\s*=\s*["'](\d+)["']/i);
+    const frameMatch = xmlContent.match(/\bframeRate\s*=\s*["'](\d+(?:\.\d+)?)["']/i);
+    const langMatch = xmlContent.match(/\bxml:lang\s*=\s*["']([^"']+)["']/i);
+    const tickRate = tickMatch ? Number(tickMatch[1]) || 10000000 : 10000000;
+    const frameRate = frameMatch ? Number(frameMatch[1]) || 24 : 24;
+    const lang = langMatch ? langMatch[1] : "";
+
+    const rawCues = [];
+    const pRegex = /<p\b([^>]*)>([\s\S]*?)<\/p>/gi;
+    let m;
+    while ((m = pRegex.exec(xmlContent)) !== null) {
+      const attrs = m[1];
+      const inner = m[2];
+      const beginM = attrs.match(/\bbegin\s*=\s*["']([^"']+)["']/i);
+      if (!beginM) continue;
+      const endM = attrs.match(/\bend\s*=\s*["']([^"']+)["']/i);
+      const durM = attrs.match(/\bdur\s*=\s*["']([^"']+)["']/i);
+
+      const start = parseTimestampToSec(beginM[1], tickRate, frameRate);
+      let end = endM ? parseTimestampToSec(endM[1], tickRate, frameRate) : NaN;
+      if (Number.isNaN(end) && durM) {
+        const dur = parseTimestampToSec(durM[1], tickRate, frameRate);
+        if (!Number.isNaN(dur)) end = start + dur;
+      }
+      if (Number.isNaN(start) || Number.isNaN(end) || end <= start) continue;
+
+      const text = cleanCueText(inner);
+      if (text) {
+        rawCues.push({ start, end, text });
+      }
+    }
+
+    rawCues.sort((a, b) => a.start - b.start || a.end - b.end);
+
+    // Merge multi-region cues sharing identical timestamps (e.g. top + bottom line in same shot)
+    const merged = [];
+    for (const cue of rawCues) {
+      const prev = merged[merged.length - 1];
+      if (prev && Math.abs(prev.start - cue.start) < 0.06 && Math.abs(prev.end - cue.end) < 0.06) {
+        if (!prev.text.split("\n").includes(cue.text)) {
+          prev.text = `${prev.text}\n${cue.text}`;
+        }
+      } else {
+        merged.push({ ...cue });
+      }
+    }
+
+    return { cues: merged, lang };
   }
 
   function parseSrtOrVtt(content) {
@@ -231,12 +316,398 @@
 
   function parseSubtitleContent(fileName, textContent) {
     const lower = (fileName || "").toLowerCase();
+    if (/<tt[\s>]/i.test(textContent.slice(0, 500))) {
+      const { cues } = parseNetflixTtml(textContent);
+      if (cues.length > 0) return cues;
+    }
     if (lower.endsWith(".ass") || lower.endsWith(".ssa") || /\[Events\]/i.test(textContent)) {
       const cues = parseAssOrSsa(textContent);
       if (cues.length > 0) return cues;
     }
     return parseSrtOrVtt(textContent);
   }
+
+  // ---------------- SRT Exporter (Download AI-Translated / Bilingual .SRT) ----------------
+
+  function formatSrtTimestamp(sec) {
+    const totalMs = Math.max(0, Math.round(sec * 1000));
+    const h = Math.floor(totalMs / 3600000);
+    const m = Math.floor((totalMs % 3600000) / 60000);
+    const s = Math.floor((totalMs % 60000) / 1000);
+    const ms = totalMs % 1000;
+    const pad2 = (n) => String(n).padStart(2, "0");
+    const pad3 = (n) => String(n).padStart(3, "0");
+    return `${pad2(h)}:${pad2(m)}:${pad2(s)},${pad3(ms)}`;
+  }
+
+  function buildExportSrtContent(bilingual = true) {
+    if (aiTrackCues.length === 0) return "";
+    const blocks = [];
+    let seq = 1;
+    for (const c of aiTrackCues) {
+      const tr = (c.translatedText || "").trim();
+      const src = (c.srcText || "").trim();
+      const body = bilingual && tr && src && tr !== src ? `${tr}\n${src}` : tr || src;
+      if (!body) continue;
+      blocks.push(`${seq++}\n${formatSrtTimestamp(c.start)} --> ${formatSrtTimestamp(c.end)}\n${body}`);
+    }
+    return blocks.join("\n\n") + "\n";
+  }
+
+  // ---------------- Whole-Movie Playhead-First Batch Pre-Translation Scheduler ----------------
+
+  function computeAiSettingsSignature() {
+    return [
+      settings.provider,
+      settings.model,
+      settings.targetLang,
+      settings.customTargetLang,
+      settings.styleHint
+    ].join("|");
+  }
+
+  function updateBatchPill(show, text = "", ratio = 0) {
+    ensureOverlay();
+    if (!batchPillEl || !batchPillTextEl || !batchPillFillEl) return;
+    clearTimeout(pillHideTimer);
+    if (!show) {
+      batchPillEl.classList.remove("nf-ai-pill-show");
+      return;
+    }
+    batchPillTextEl.textContent = text;
+    batchPillFillEl.style.width = `${Math.min(100, Math.max(0, Math.round(ratio * 100)))}%`;
+    batchPillEl.classList.add("nf-ai-pill-show");
+  }
+
+  function pickNextBatchFromPlayhead(batchSize) {
+    const total = aiTrackCues.length;
+    if (!total) return [];
+    const video = document.querySelector("video");
+    const nowSec = video ? video.currentTime : 0;
+
+    // Find first cue whose end >= nowSec
+    let startPos = 0;
+    let lo = 0;
+    let hi = total - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (aiTrackCues[mid].end < nowSec) {
+        lo = mid + 1;
+      } else {
+        startPos = mid;
+        hi = mid - 1;
+      }
+    }
+
+    // Scan forward from current playhead, then wrap around to 0..startPos-1
+    let firstPendingIdx = -1;
+    for (let step = 0; step < total; step++) {
+      const idx = (startPos + step) % total;
+      if (aiTrackCues[idx].state === "pending") {
+        firstPendingIdx = idx;
+        break;
+      }
+    }
+    if (firstPendingIdx === -1) return [];
+
+    // Collect a contiguous chunk starting at firstPendingIdx so scene dialogue context stays intact!
+    const batch = [];
+    for (let i = firstPendingIdx; i < total && batch.length < batchSize; i++) {
+      if (aiTrackCues[i].state === "pending") {
+        aiTrackCues[i].state = "inflight";
+        batch.push(aiTrackCues[i]);
+      } else if (batch.length > 0) {
+        // Stop contiguous batch at already-processed boundary to preserve contiguous dialogue
+        break;
+      }
+    }
+    return batch;
+  }
+
+  async function startWholeMoviePreTranslation(sourceCues, sourceLabel = "netflix", forceRestart = false) {
+    if (!Array.isArray(sourceCues) || sourceCues.length === 0) {
+      return { ok: false, error: t("当前尚未捕获到完整字幕轨", "No full subtitle track available yet") };
+    }
+
+    const sig = `${sourceLabel}|${sourceCues.length}|${sourceCues[0]?.text?.slice(0, 24)}|${computeAiSettingsSignature()}`;
+    if (!forceRestart && sig === aiBatchSignature && (aiBatchRunning || aiBatchDoneCount === aiTrackCues.length)) {
+      startAiTrackSyncLoop();
+      return { ok: true, alreadyRunning: true, total: aiTrackCues.length, done: aiBatchDoneCount };
+    }
+
+    const jobId = ++aiBatchJobId;
+    aiBatchSignature = sig;
+    aiTrackSourceLabel = sourceLabel;
+    aiBatchLastError = "";
+    aiBatchDoneCount = 0;
+    lastAiTrackCueKey = "";
+
+    aiTrackCues = sourceCues.map((c, index) => {
+      const alreadyTarget = isAlreadyInTargetLang(c.text);
+      if (alreadyTarget) aiBatchDoneCount++;
+      return {
+        index,
+        start: c.start,
+        end: c.end,
+        srcText: c.text,
+        translatedText: alreadyTarget ? c.text : "",
+        state: alreadyTarget ? "done" : "pending"
+      };
+    });
+
+    startAiTrackSyncLoop();
+    syncAiTrackSubtitleNow();
+
+    if (aiBatchDoneCount === aiTrackCues.length) {
+      aiBatchRunning = false;
+      updateBatchPill(
+        true,
+        t(`✅ 字幕已是目标语言（共 ${aiTrackCues.length} 句）`, `✅ Already in target language (${aiTrackCues.length} cues)`),
+        1
+      );
+      pillHideTimer = setTimeout(() => updateBatchPill(false), 3000);
+      return { ok: true, total: aiTrackCues.length, done: aiBatchDoneCount };
+    }
+
+    aiBatchRunning = true;
+    const total = aiTrackCues.length;
+    updateBatchPill(
+      true,
+      t(`⚡ AI 整片预译中 0 / ${total}`, `⚡ Pre-translating movie 0 / ${total}`),
+      aiBatchDoneCount / total
+    );
+
+    let isFirstSprint = true;
+    let consecutiveErrors = 0;
+
+    async function runWorker() {
+      while (jobId === aiBatchJobId && settings.enabled && settings.mode === "ai") {
+        // First batch around current playback time uses smaller sprint (10 lines) so playback starts in ~2s!
+        const size = isFirstSprint ? 10 : 22;
+        isFirstSprint = false;
+        const batch = pickNextBatchFromPlayhead(size);
+        if (batch.length === 0) break;
+
+        const firstIdx = batch[0].index;
+        const priorContext = [];
+        for (let p = Math.max(0, firstIdx - 3); p < firstIdx; p++) {
+          if (aiTrackCues[p]?.srcText) {
+            priorContext.push(aiTrackCues[p].srcText.replace(/\s*\n\s*/g, " / "));
+          }
+        }
+
+        try {
+          const resp = await chrome.runtime.sendMessage({
+            type: "TRANSLATE_BATCH",
+            items: batch.map((b) => ({ id: b.index, text: b.srcText })),
+            context: priorContext
+          });
+
+          if (jobId !== aiBatchJobId) return;
+
+          if (resp && resp.ok && resp.translations) {
+            consecutiveErrors = 0;
+            for (const b of batch) {
+              const tr = resp.translations[b.index];
+              if (tr) {
+                b.translatedText = tr;
+                b.state = "done";
+                aiBatchDoneCount++;
+              } else {
+                b.state = "done";
+                b.translatedText = b.srcText;
+                aiBatchDoneCount++;
+              }
+            }
+            lastAiTrackCueKey = "";
+            syncAiTrackSubtitleNow();
+            updateBatchPill(
+              true,
+              t(
+                `⚡ AI 整片预译中 ${aiBatchDoneCount} / ${total} (${Math.round((aiBatchDoneCount / total) * 100)}%)`,
+                `⚡ Pre-translating ${aiBatchDoneCount} / ${total} (${Math.round((aiBatchDoneCount / total) * 100)}%)`
+              ),
+              aiBatchDoneCount / total
+            );
+          } else {
+            consecutiveErrors++;
+            aiBatchLastError = resp?.error || "Batch translation failed";
+            batch.forEach((b) => {
+              b.state = "pending";
+            });
+            if (consecutiveErrors >= 3) {
+              aiBatchRunning = false;
+              updateBatchPill(
+                true,
+                t(`❌ 整片预译暂停：${aiBatchLastError}`, `❌ Pre-translate paused: ${aiBatchLastError}`),
+                aiBatchDoneCount / total
+              );
+              pillHideTimer = setTimeout(() => updateBatchPill(false), 5000);
+              return;
+            }
+            await new Promise((r) => setTimeout(r, 1200));
+          }
+        } catch (err) {
+          if (jobId !== aiBatchJobId) return;
+          consecutiveErrors++;
+          aiBatchLastError = err?.message || "Extension communication error";
+          batch.forEach((b) => {
+            b.state = "pending";
+          });
+          if (consecutiveErrors >= 3) {
+            aiBatchRunning = false;
+            updateBatchPill(false);
+            return;
+          }
+          await new Promise((r) => setTimeout(r, 1200));
+        }
+      }
+    }
+
+    // Launch 2 concurrent workers (Worker 1 grabs immediate playhead sprint, Worker 2 pipelines the next scene!)
+    Promise.all([runWorker(), runWorker()]).then(() => {
+      if (jobId !== aiBatchJobId) return;
+      aiBatchRunning = false;
+      if (aiBatchDoneCount >= total) {
+        updateBatchPill(
+          true,
+          t(`✅ 整片翻译完成（共 ${total} 句 · 全程 0 延迟）`, `✅ Full movie translated (${total} cues · 0ms latency)`),
+          1
+        );
+        pillHideTimer = setTimeout(() => updateBatchPill(false), 4000);
+      }
+    });
+
+    return { ok: true, started: true, total };
+  }
+
+  function stopWholeMoviePreTranslation() {
+    aiBatchJobId++;
+    aiBatchRunning = false;
+    stopAiTrackSyncLoop();
+    updateBatchPill(false);
+  }
+
+  function findActiveAiTrackCues(videoTimeSec) {
+    if (!aiTrackCues.length) return null;
+    const tSec = videoTimeSec + (Number(settings.timeOffset) || 0);
+    if (tSec < 0) return null;
+
+    let lo = 0;
+    let hi = aiTrackCues.length - 1;
+    let idx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (aiTrackCues[mid].start <= tSec) {
+        idx = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (idx === -1) return null;
+
+    const active = [];
+    const scanStart = Math.max(0, idx - 6);
+    for (let i = scanStart; i <= idx; i++) {
+      const c = aiTrackCues[i];
+      if (c.start <= tSec && tSec <= c.end) {
+        active.push(c);
+      }
+    }
+    return active.length > 0 ? active : null;
+  }
+
+  function syncAiTrackSubtitleNow() {
+    if (!settings.enabled || settings.mode !== "ai" || !isWatchPage() || !aiTrackCues.length) {
+      return false;
+    }
+    const video = document.querySelector("video");
+    if (!video) return false;
+
+    const activeList = findActiveAiTrackCues(video.currentTime);
+    if (!activeList) {
+      if (lastAiTrackCueKey !== "__EMPTY__") {
+        lastAiTrackCueKey = "__EMPTY__";
+        clearOverlay();
+      }
+      return true;
+    }
+
+    // Only take over with 0ms track rendering once the active cue's batch has completed;
+    // if still pending in the very first 1-2s, return false so single-line live translation covers the gap!
+    const allReady = activeList.every((c) => c.state === "done" && c.translatedText);
+    if (!allReady) {
+      return false;
+    }
+
+    const primary = activeList.map((c) => c.translatedText).join("\n");
+    const secondary = activeList.map((c) => c.srcText).join("\n");
+    const key = `${primary}||${secondary}||${settings.displayMode}`;
+    if (key !== lastAiTrackCueKey) {
+      lastAiTrackCueKey = key;
+      renderSubtitle(primary, secondary !== primary ? secondary : "", false);
+    }
+    return true;
+  }
+
+  function startAiTrackSyncLoop() {
+    if (aiTrackSyncTimer) return;
+    aiTrackSyncTimer = setInterval(syncAiTrackSubtitleNow, 90);
+  }
+
+  function stopAiTrackSyncLoop() {
+    if (aiTrackSyncTimer) {
+      clearInterval(aiTrackSyncTimer);
+      aiTrackSyncTimer = null;
+    }
+  }
+
+  // Handle full Netflix TTML/WebVTT tracks arriving from netflix-hook.js (MAIN world)
+  function initNetflixTrackReceiver() {
+    window.addEventListener("message", (e) => {
+      if (e.source !== window || !e.data || e.data.source !== "nf-sub-helper-main") return;
+      if (e.data.type !== "NF_SUB_TRACK_CAPTURED") return;
+
+      const payload = e.data.payload;
+      if (!payload || !payload.content) return;
+
+      let parsedCues = [];
+      let lang = "";
+      if (/<tt[\s>]/i.test(payload.content.slice(0, 500))) {
+        const res = parseNetflixTtml(payload.content);
+        parsedCues = res.cues;
+        lang = res.lang;
+      } else {
+        parsedCues = parseSrtOrVtt(payload.content);
+      }
+
+      if (!parsedCues.length) return;
+
+      // Do not overwrite an existing full dialogue track (>= 80 cues) on the same movie with a tiny forced-narrative track (< 30 cues)
+      if (
+        capturedTrackPath === location.pathname &&
+        capturedSourceCues.length >= 80 &&
+        parsedCues.length < 30
+      ) {
+        return;
+      }
+
+      capturedSourceCues = parsedCues;
+      capturedTrackLang = lang;
+      capturedTrackPath = location.pathname;
+      hasSeenNativeCue = true;
+
+      if (settings.enabled && settings.mode === "ai" && settings.preTranslateMovie !== false && isWatchPage()) {
+        startWholeMoviePreTranslation(capturedSourceCues, "netflix", false);
+      }
+    });
+
+    // Request any tracks already captured by netflix-hook.js at document_start
+    window.postMessage({ source: "nf-sub-helper-isolated", type: "NF_REQUEST_CAPTURED_TRACKS" }, "*");
+  }
+
+  // ---------------- Local Subtitle Loading & ZIP Picker ----------------
 
   function loadLocalSubtitleText(fileName, textContent, opts = {}) {
     const cues = parseSubtitleContent(fileName, textContent);
@@ -253,6 +724,7 @@
       zipSubtitleEntries = [];
       activeZipIndex = -1;
     }
+    stopWholeMoviePreTranslation();
     localCues = cues;
     localFileName = fileName;
     lastLocalCueText = "";
@@ -283,8 +755,6 @@
     applyVisualSettings();
     showToast(t("已清除本地外挂字幕", "Cleared local subtitle"));
   }
-
-  // ---------------- In-Player ZIP Archive Picker Modal ----------------
 
   function formatTagLabel(tag) {
     if (tag === "bilingual") return t("双语", "Bilingual");
@@ -321,7 +791,6 @@
     if (!zipBackdropEl) {
       zipBackdropEl = document.createElement("div");
       zipBackdropEl.id = "nf-ai-zip-backdrop";
-      // Prevent clicks/keys inside modal from toggling Netflix playback
       ["click", "mousedown", "mouseup", "dblclick", "pointerdown", "pointerup"].forEach((evtName) => {
         zipBackdropEl.addEventListener(evtName, (e) => {
           e.stopPropagation();
@@ -605,6 +1074,22 @@
       container.appendChild(toastEl);
     }
 
+    if (!batchPillEl) {
+      batchPillEl = document.createElement("div");
+      batchPillEl.id = "nf-ai-batch-pill";
+      batchPillTextEl = document.createElement("span");
+      const bar = document.createElement("div");
+      bar.className = "nf-ai-pill-bar";
+      batchPillFillEl = document.createElement("div");
+      batchPillFillEl.className = "nf-ai-pill-fill";
+      bar.appendChild(batchPillFillEl);
+      batchPillEl.appendChild(batchPillTextEl);
+      batchPillEl.appendChild(bar);
+    }
+    if (batchPillEl.parentElement !== container) {
+      container.appendChild(batchPillEl);
+    }
+
     if (!dropHintEl) {
       dropHintEl = document.createElement("div");
       dropHintEl.id = "nf-ai-drop-hint";
@@ -679,7 +1164,7 @@
     overlayEl.classList.add("nf-ai-visible");
   }
 
-  // ---------------- Native Subtitle Extraction & AI Translation ----------------
+  // ---------------- Native Subtitle Extraction & Live Fallback ----------------
 
   function extractNativeSubtitleText(timedTextEl) {
     if (!timedTextEl) return "";
@@ -711,6 +1196,12 @@
 
   async function handleAiSubtitleChange(rawText) {
     if (!settings.enabled || settings.mode !== "ai" || !isWatchPage()) return;
+
+    // If whole-movie pre-translated cue at current video time is already ready, let 0ms track sync handle it!
+    if (aiTrackCues.length > 0 && syncAiTrackSubtitleNow()) {
+      return;
+    }
+
     if (!rawText) {
       clearOverlay();
       return;
@@ -736,6 +1227,8 @@
         context: ctxSnapshot
       });
       if (reqId !== currentRequestId || !settings.enabled || settings.mode !== "ai") return;
+      // Don't overwrite if 0ms pre-translated cue became ready meanwhile
+      if (aiTrackCues.length > 0 && syncAiTrackSubtitleNow()) return;
 
       if (resp && resp.ok && resp.translation) {
         pushContext(rawText);
@@ -767,13 +1260,21 @@
 
   function armNoSourceSubtitleHint() {
     clearTimeout(noSourceHintTimer);
-    if (!settings.enabled || settings.mode !== "ai" || !isWatchPage() || hasSeenNativeCue) return;
+    if (!settings.enabled || settings.mode !== "ai" || !isWatchPage() || hasSeenNativeCue || capturedSourceCues.length > 0) {
+      return;
+    }
     noSourceHintTimer = setTimeout(() => {
-      if (settings.enabled && settings.mode === "ai" && isWatchPage() && !hasSeenNativeCue) {
+      if (
+        settings.enabled &&
+        settings.mode === "ai" &&
+        isWatchPage() &&
+        !hasSeenNativeCue &&
+        capturedSourceCues.length === 0
+      ) {
         showToast(
           t(
-            "💡 AI 翻译已就绪：请在 Netflix 右下角开启任一原文字幕（如 English）",
-            "💡 AI Mode ON: Enable a source subtitle (e.g. English) in Netflix's menu"
+            "💡 AI 整片翻译：请在 Netflix 右下角点选任一原文字幕（如 English）",
+            "💡 AI Pre-Translate: Select a source subtitle (e.g. English) in Netflix's menu"
           )
         );
       }
@@ -785,7 +1286,7 @@
     if (timedTextObserver) timedTextObserver.disconnect();
     observedTimedTextEl = el;
     contextHistory = [];
-    if (settings.mode === "ai") clearOverlay();
+    if (settings.mode === "ai" && !aiTrackCues.length) clearOverlay();
     if (!el) return;
 
     ensureOverlay();
@@ -799,7 +1300,7 @@
     armNoSourceSubtitleHint();
   }
 
-  // ---------------- Drag-and-Drop (.srt / .ass / .vtt / .zip) Directly onto Netflix ----------------
+  // ---------------- Drag-and-Drop (.srt / .ass / .vtt / .zip) ----------------
 
   function initDragAndDrop() {
     let dragDepth = 0;
@@ -860,7 +1361,9 @@
     settings.timeOffset = next;
     await chrome.storage.local.set({ timeOffset: next });
     lastLocalCueText = "";
-    syncLocalSubtitleNow();
+    lastAiTrackCueKey = "";
+    if (settings.mode === "local") syncLocalSubtitleNow();
+    else syncAiTrackSubtitleNow();
     const sign = next > 0 ? "+" : "";
     const hint = next > 0 ? t("提前", "earlier") : next < 0 ? t("延后", "later") : t("同步", "synced");
     showToast(
@@ -893,9 +1396,10 @@
         applyVisualSettings();
         if (nextEnabled) {
           lastLocalCueText = "";
+          lastAiTrackCueKey = "";
           currentSourceText = "";
           if (settings.mode === "local") syncLocalSubtitleNow();
-          else scheduleSubtitleRead();
+          else if (!syncAiTrackSubtitleNow()) scheduleSubtitleRead();
           showToast(t("字幕助手：已开启", "Subtitles: ON"));
         } else {
           clearOverlay();
@@ -904,8 +1408,11 @@
         return;
       }
 
-      // G / H: nudge local subtitle timing (-/+ 0.5s, Shift for 0.1s)
-      if (!e.altKey && !e.ctrlKey && !e.metaKey && settings.mode === "local" && localCues.length > 0) {
+      // G / H: nudge subtitle timing (-/+ 0.5s, Shift for 0.1s) in local mode or pre-translated AI track mode
+      const hasTimedTrack =
+        (settings.mode === "local" && localCues.length > 0) ||
+        (settings.mode === "ai" && aiTrackCues.length > 0);
+      if (!e.altKey && !e.ctrlKey && !e.metaKey && hasTimedTrack) {
         const step = e.shiftKey ? 0.1 : 0.5;
         if (e.code === "KeyG") {
           e.preventDefault();
@@ -925,10 +1432,20 @@
     if (!isWatchPage()) {
       attachTimedTextObserver(null);
       stopLocalSyncLoop();
+      stopWholeMoviePreTranslation();
       clearOverlay();
       return;
     }
-    if (localCues.length > 0) startLocalSyncLoop();
+    if (settings.mode === "local" && localCues.length > 0) {
+      startLocalSyncLoop();
+    } else if (
+      settings.mode === "ai" &&
+      settings.enabled &&
+      settings.preTranslateMovie !== false &&
+      capturedSourceCues.length > 0
+    ) {
+      startWholeMoviePreTranslation(capturedSourceCues, "netflix", false);
+    }
     const timedTextEl = document.querySelector(".player-timedtext");
     if (timedTextEl && timedTextEl !== observedTimedTextEl) {
       attachTimedTextObserver(timedTextEl);
@@ -937,6 +1454,7 @@
   }
 
   function initObservers() {
+    initNetflixTrackReceiver();
     scanForPlayer();
     initDragAndDrop();
     initKeyboardShortcuts();
@@ -945,6 +1463,14 @@
     rootObserver = new MutationObserver(() => {
       if (location.pathname !== lastPath) {
         lastPath = location.pathname;
+        stopWholeMoviePreTranslation();
+        capturedSourceCues = [];
+        capturedTrackLang = "";
+        capturedTrackPath = "";
+        aiTrackCues = [];
+        aiBatchSignature = "";
+        aiBatchDoneCount = 0;
+        hasSeenNativeCue = false;
         if (!isWatchPage()) {
           localCues = [];
           localFileName = "";
@@ -953,6 +1479,8 @@
           activeZipIndex = -1;
           lastLocalCueText = "";
           closeZipModal();
+        } else {
+          window.postMessage({ source: "nf-sub-helper-isolated", type: "NF_REQUEST_CAPTURED_TRACKS" }, "*");
         }
       }
       if (isWatchPage()) {
@@ -963,6 +1491,7 @@
       } else if (observedTimedTextEl) {
         attachTimedTextObserver(null);
         stopLocalSyncLoop();
+        stopWholeMoviePreTranslation();
         clearOverlay();
       }
     });
@@ -982,8 +1511,7 @@
     if (!msg || !msg.type) return false;
 
     if (msg.type === "LOAD_LOCAL_SUBTITLE") {
-      const res = loadLocalSubtitleText(msg.fileName, msg.content);
-      sendResponse(res);
+      sendResponse(loadLocalSubtitleText(msg.fileName, msg.content));
       return false;
     }
 
@@ -1020,6 +1548,66 @@
       return false;
     }
 
+    if (msg.type === "START_WHOLE_MOVIE_TRANSLATION") {
+      // Prefer captured Netflix track, or fall back to translating currently loaded local foreign subtitle!
+      const source =
+        msg.source === "local" && localCues.length > 0
+          ? { cues: localCues, label: localFileName || "local" }
+          : capturedSourceCues.length > 0
+            ? { cues: capturedSourceCues, label: "netflix" }
+            : localCues.length > 0
+              ? { cues: localCues, label: localFileName || "local" }
+              : null;
+
+      if (!source) {
+        window.postMessage({ source: "nf-sub-helper-isolated", type: "NF_REQUEST_CAPTURED_TRACKS" }, "*");
+        sendResponse({
+          ok: false,
+          error: t(
+            "尚未捕获到 Netflix 完整原文字幕：请在播放器右下角开启或切换一次原文字幕（如 English），或先导入一份外语字幕文件。",
+            "No full subtitle track captured yet: select/toggle a source subtitle (e.g. English) in Netflix's subtitle menu, or load a local subtitle file first."
+          )
+        });
+        return false;
+      }
+
+      settings.mode = "ai";
+      settings.enabled = true;
+      chrome.storage.local.set({ mode: "ai", enabled: true });
+      stopLocalSyncLoop();
+      applyVisualSettings();
+      startWholeMoviePreTranslation(source.cues, source.label, Boolean(msg.force)).then(sendResponse);
+      return true;
+    }
+
+    if (msg.type === "GET_AI_BATCH_STATUS") {
+      sendResponse({
+        isWatchPage: isWatchPage(),
+        hasCapturedNetflixTrack: capturedSourceCues.length > 0,
+        capturedCount: capturedSourceCues.length,
+        capturedLang: capturedTrackLang,
+        hasLocalCues: localCues.length > 0,
+        localFileName,
+        localCount: localCues.length,
+        running: aiBatchRunning,
+        total: aiTrackCues.length,
+        done: aiBatchDoneCount,
+        sourceLabel: aiTrackSourceLabel,
+        lastError: aiBatchLastError
+      });
+      return false;
+    }
+
+    if (msg.type === "EXPORT_TRANSLATED_SRT") {
+      const srt = buildExportSrtContent(msg.bilingual !== false);
+      sendResponse({
+        ok: Boolean(srt),
+        srt,
+        fileName: `Netflix-AI-${settings.targetLang || "Subtitles"}-${msg.bilingual !== false ? "Bilingual" : "Translated"}.srt`
+      });
+      return false;
+    }
+
     if (msg.type === "GET_LOCAL_SUBTITLE_STATUS") {
       sendResponse({
         isWatchPage: isWatchPage(),
@@ -1049,31 +1637,26 @@
 
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== "local") return;
-    let shouldRefreshAi = false;
+    let shouldRestartBatch = false;
+    let shouldRefreshSingle = false;
     for (const [k, change] of Object.entries(changes)) {
       settings[k] = change.newValue;
-      if (
-        [
-          "enabled",
-          "mode",
-          "provider",
-          "model",
-          "apiKey",
-          "apiBaseUrl",
-          "styleHint",
-          "targetLang",
-          "customTargetLang"
-        ].includes(k)
-      ) {
-        shouldRefreshAi = true;
+      if (["provider", "model", "apiKey", "apiBaseUrl", "styleHint", "targetLang", "customTargetLang"].includes(k)) {
+        shouldRestartBatch = true;
+        shouldRefreshSingle = true;
+      }
+      if (["enabled", "mode", "preTranslateMovie"].includes(k)) {
+        shouldRefreshSingle = true;
       }
     }
     applyVisualSettings();
     if (!settings.enabled) {
+      stopWholeMoviePreTranslation();
       clearOverlay();
       return;
     }
     if (settings.mode === "local") {
+      stopWholeMoviePreTranslation();
       lastLocalCueText = "";
       if (localCues.length > 0) {
         startLocalSyncLoop();
@@ -1083,7 +1666,26 @@
       }
     } else {
       stopLocalSyncLoop();
-      if (shouldRefreshAi) {
+      if (settings.preTranslateMovie === false) {
+        stopWholeMoviePreTranslation();
+        aiTrackCues = [];
+        aiBatchSignature = "";
+      } else if (isWatchPage()) {
+        const src =
+          capturedSourceCues.length > 0
+            ? { cues: capturedSourceCues, label: "netflix" }
+            : aiTrackSourceLabel && aiTrackCues.length > 0 && shouldRestartBatch
+              ? { cues: aiTrackCues.map((c) => ({ start: c.start, end: c.end, text: c.srcText })), label: aiTrackSourceLabel }
+              : null;
+        if (src && (shouldRestartBatch || aiTrackCues.length === 0)) {
+          startWholeMoviePreTranslation(src.cues, src.label, shouldRestartBatch);
+        } else if (aiTrackCues.length > 0) {
+          startAiTrackSyncLoop();
+          lastAiTrackCueKey = "";
+          syncAiTrackSubtitleNow();
+        }
+      }
+      if (shouldRefreshSingle && !syncAiTrackSubtitleNow()) {
         currentSourceText = "";
         scheduleSubtitleRead();
       }

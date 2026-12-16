@@ -5,6 +5,7 @@
 const DEFAULT_SETTINGS = {
   enabled: true,
   mode: "local",
+  preTranslateMovie: true, // Pre-translate full movie in batches for 0ms playback latency
   uiLang: "auto", // auto | zh | en
   targetLang: "zh-CN",
   customTargetLang: "",
@@ -178,7 +179,7 @@ const TARGET_LANGUAGES = {
 const NON_CHAT_MODEL_RE =
   /(whisper|tts|dall-e|embedding|text-embedding|moderation|rerank|babbage|davinci-002|stable-diffusion|flux|imagen|veo|audio-preview|realtime-preview|transcribe)/i;
 
-const MAX_CACHE_SIZE = 1000;
+const MAX_CACHE_SIZE = 4000;
 const translationCache = new Map();
 const inflightRequests = new Map();
 
@@ -256,6 +257,67 @@ function buildUserPrompt(text, context) {
   }
   const ctxLines = recent.map((line, idx) => `[Context ${idx + 1}] ${line}`).join("\n");
   return `${ctxLines}\n\n[Current subtitle — translate ONLY this line]:\n${text}`;
+}
+
+function buildBatchSystemPrompt(settings) {
+  const target = resolveTargetLanguageInfo(settings);
+  const styleRule =
+    settings.styleHint === "concise"
+      ? "Keep each line tight and concise for fast reading."
+      : "Translate naturally like a top cinema localization director—keep character tone, slang, humor, pronouns, and scene continuity coherent across the entire batch.";
+
+  return [
+    `You are an elite Netflix movie subtitle localization director. Translate every numbered subtitle cue into ${target.name}.`,
+    target.notes,
+    styleRule,
+    "Strict format rules:",
+    "1. Every input cue begins with a tag like [#0], [#1], [#2]. You MUST output the exact same [#id] tag at the start of each translated line.",
+    "2. NEVER merge two [#id] lines together and NEVER skip any [#id]. One input [#id] = one output [#id].",
+    "3. If an input cue contains ' ⏎ ' (indicating a line break / two speakers within one cue), keep ' ⏎ ' in the translated line.",
+    `4. Output ONLY the [#id] translated lines in ${target.name}—no commentary, no markdown fences, and do not repeat the source text.`
+  ].join("\n");
+}
+
+function buildBatchUserPrompt(items, context) {
+  const recent = Array.isArray(context) && context.length > 0 ? context.slice(-3) : [];
+  const encodedLines = items.map((it) => `[#${it.id}] ${String(it.text).replace(/\r?\n+/g, " ⏎ ")}`).join("\n");
+  if (recent.length === 0) {
+    return encodedLines;
+  }
+  const ctxHeader = recent.map((line, i) => `(Prior context ${i + 1}: ${line})`).join("\n");
+  return `${ctxHeader}\n\n[Translate every [#id] cue below]:\n${encodedLines}`;
+}
+
+function parseBatchTranslationOutput(rawOutput, expectedIds) {
+  let cleaned = String(rawOutput || "").trim();
+  cleaned = cleaned.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+  cleaned = cleaned.replace(/^```[\s\S]*?\n|```$/g, "").trim();
+
+  const map = new Map();
+  const regex = /^\s*\[?#(\d+)\]?[:：.\s-]*([\s\S]*?)(?=^\s*\[?#\d+\]?[:：.\s-]|\s*$)/gm;
+  let m;
+  while ((m = regex.exec(cleaned)) !== null) {
+    const id = Number(m[1]);
+    const val = cleanTranslation(String(m[2] || "").replace(/\s*⏎\s*/g, "\n"));
+    if (!Number.isNaN(id) && val) {
+      map.set(id, val);
+    }
+  }
+
+  // Fallback if model returned exact line count without [#id] prefixes
+  if (map.size === 0 && expectedIds.length > 0) {
+    const rawLines = cleaned
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (rawLines.length === expectedIds.length) {
+      expectedIds.forEach((id, idx) => {
+        const val = cleanTranslation(rawLines[idx].replace(/^\d+[.)、:：\s-]+/, "").replace(/\s*⏎\s*/g, "\n"));
+        if (val) map.set(id, val);
+      });
+    }
+  }
+  return map;
 }
 
 function cleanTranslation(raw) {
@@ -699,6 +761,296 @@ async function fetchAvailableModels(settingsInput) {
 
 // ---------------- Main Translation Orchestrator ----------------
 
+async function requestRawModelText(systemPrompt, userPrompt, settings, maxTokens = 200, timeoutMs = 10000) {
+  const provider = settings.provider || "gemini";
+  const preset = PROVIDER_PRESETS[provider] || PROVIDER_PRESETS.custom;
+
+  if (provider === "gemini") {
+    const model = (settings.model || "gemini-2.5-flash").trim().replace(/^models\//, "");
+    const baseUrl = resolveRawBaseUrl(settings).replace(/\/+$/, "");
+    const url = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(settings.apiKey.trim())}`;
+    const body = {
+      system_instruction: { parts: [{ text: systemPrompt }] },
+      contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+      generationConfig: {
+        temperature: 0.3,
+        maxOutputTokens: maxTokens,
+        thinkingConfig: { thinkingBudget: 0 }
+      }
+    };
+    let res = await fetchWithTimeout(
+      url,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
+      timeoutMs
+    );
+    if (res.status === 400) {
+      const errText = await res.text();
+      if (errText.includes("thinkingConfig") || errText.includes("thinkingBudget")) {
+        if (model.includes("2.5-pro")) {
+          body.generationConfig.thinkingConfig = { thinkingBudget: 128 };
+        } else {
+          delete body.generationConfig.thinkingConfig;
+        }
+        res = await fetchWithTimeout(
+          url,
+          { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
+          timeoutMs
+        );
+        if (res.status === 400 && body.generationConfig.thinkingConfig) {
+          delete body.generationConfig.thinkingConfig;
+          res = await fetchWithTimeout(
+            url,
+            { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
+            timeoutMs
+          );
+        }
+      } else {
+        throw new Error(`Gemini HTTP 400: ${errText.slice(0, 180)}`);
+      }
+    }
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 180)}`);
+    }
+    const data = await res.json();
+    const out =
+      data?.candidates?.[0]?.content?.parts
+        ?.filter((p) => !p.thought)
+        ?.map((p) => p.text || "")
+        .join("") || "";
+    if (!out) throw new Error(msg(settings, "Gemini 返回内容为空", "Gemini returned empty response"));
+    return out;
+  }
+
+  if (provider === "anthropic") {
+    const model = (settings.model || PROVIDER_PRESETS.anthropic.defaultModel).trim();
+    const v1Base = normalizeAnthropicV1Base(resolveRawBaseUrl(settings));
+    const res = await fetchWithTimeout(
+      `${v1Base}/messages`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-api-key": settings.apiKey.trim(),
+          "anthropic-version": "2023-06-01",
+          "anthropic-dangerous-direct-browser-access": "true"
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: maxTokens,
+          temperature: 0.3,
+          system: systemPrompt,
+          messages: [{ role: "user", content: userPrompt }]
+        })
+      },
+      timeoutMs
+    );
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Claude HTTP ${res.status}: ${errText.slice(0, 180)}`);
+    }
+    const data = await res.json();
+    const out = Array.isArray(data?.content)
+      ? data.content
+          .filter((b) => b?.type === "text")
+          .map((b) => b.text || "")
+          .join("")
+      : "";
+    if (!out) throw new Error(msg(settings, "Claude 返回内容为空", "Claude returned empty response"));
+    return out;
+  }
+
+  // OpenAI-compatible providers
+  const baseUrl = normalizeOpenAIBase(resolveRawBaseUrl(settings), provider);
+  const model = (settings.model || preset.defaultModel).trim();
+  const headers = { "Content-Type": "application/json" };
+  const key = (settings.apiKey || "").trim();
+  if (key) headers.Authorization = `Bearer ${key}`;
+  if (provider === "openrouter" || baseUrl.includes("openrouter.ai")) {
+    headers["HTTP-Referer"] = "https://github.com/1924902988hu-del/netflix-subtitles-helper";
+    headers["X-Title"] = "Netflix Subtitles Helper";
+  }
+
+  const messages = [
+    { role: "system", content: systemPrompt },
+    { role: "user", content: userPrompt }
+  ];
+  let body = { model, temperature: 0.3, max_tokens: maxTokens, messages };
+  if (provider === "openrouter" || baseUrl.includes("openrouter.ai")) {
+    body.provider = { sort: "throughput" };
+  }
+  if (model.toLowerCase().includes("qwen3") && ["qwen", "siliconflow", "ollama", "custom"].includes(provider)) {
+    body.enable_thinking = false;
+    if (provider === "ollama") body.think = false;
+  }
+
+  let res = await fetchWithTimeout(
+    `${baseUrl}/chat/completions`,
+    { method: "POST", headers, body: JSON.stringify(body) },
+    timeoutMs
+  );
+  if (res.status === 400 || res.status === 422) {
+    const errText = await res.text();
+    if (
+      errText.includes("max_completion_tokens") ||
+      errText.includes("temperature") ||
+      errText.includes("enable_thinking") ||
+      errText.includes("think") ||
+      errText.includes("provider")
+    ) {
+      body = { model, max_completion_tokens: Math.round(maxTokens * 1.4), messages };
+      res = await fetchWithTimeout(
+        `${baseUrl}/chat/completions`,
+        { method: "POST", headers, body: JSON.stringify(body) },
+        timeoutMs
+      );
+    } else {
+      throw new Error(`API HTTP ${res.status}: ${errText.slice(0, 180)}`);
+    }
+  }
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`API HTTP ${res.status}: ${errText.slice(0, 180)}`);
+  }
+  const data = await res.json();
+  const out = data?.choices?.[0]?.message?.content || "";
+  if (!out) throw new Error(msg(settings, "模型返回内容为空", "Model returned empty response"));
+  return out;
+}
+
+async function performBatchTranslation(items, context = [], settingsOverride = null) {
+  const settings = settingsOverride ? { ...DEFAULT_SETTINGS, ...settingsOverride } : await getSettings();
+  if (!Array.isArray(items) || items.length === 0) {
+    return { ok: true, translations: {} };
+  }
+
+  const target = resolveTargetLanguageInfo(settings);
+  const preset = PROVIDER_PRESETS[settings.provider] || PROVIDER_PRESETS.custom;
+  const effectiveModel = (settings.model || preset.defaultModel || "").trim();
+  const makeKey = (txt) => `${settings.provider}|${effectiveModel}|${target.code}|${settings.styleHint}|${txt.trim()}`;
+
+  const translations = {};
+  const pending = [];
+
+  for (const item of items) {
+    const norm = String(item?.text || "").trim();
+    if (!norm) {
+      translations[item.id] = "";
+      continue;
+    }
+    const hit = cacheGet(makeKey(norm));
+    if (hit) {
+      translations[item.id] = hit;
+    } else {
+      pending.push({ id: Number(item.id), text: norm });
+    }
+  }
+
+  if (pending.length === 0) {
+    return { ok: true, translations, cachedAll: true };
+  }
+
+  const start = Date.now();
+  const hasKey = Boolean(settings.apiKey && settings.apiKey.trim());
+
+  try {
+    if (settings.provider === "google_free" || (preset.requiresKey && !hasKey && settings.fallbackToGoogle)) {
+      // Fast Google Free batching via unambiguous separator
+      const joined = pending.map((it) => `[#${it.id}] ${it.text.replace(/\r?\n+/g, " ⏎ ")}`).join("\n");
+      const raw = await translateViaGoogleFree(joined, settings);
+      const parsed = parseBatchTranslationOutput(raw, pending.map((p) => p.id));
+      for (const it of pending) {
+        let val = parsed.get(it.id);
+        if (!val) {
+          val = await translateViaGoogleFree(it.text, settings);
+        }
+        if (val) {
+          translations[it.id] = val;
+          cacheSet(makeKey(it.text), val);
+        }
+      }
+      return { ok: true, translations, ms: Date.now() - start, engine: "google_free" };
+    }
+
+    if (preset.requiresKey && !hasKey) {
+      throw new Error(msg(settings, "请先在插件弹窗中填写 API Key", "Please enter an API Key in the extension popup"));
+    }
+
+    const sysPrompt = buildBatchSystemPrompt(settings);
+    const usrPrompt = buildBatchUserPrompt(pending, context);
+    const maxOutTokens = Math.min(4096, Math.max(600, pending.length * 115));
+    const rawOutput = await requestRawModelText(sysPrompt, usrPrompt, settings, maxOutTokens, 38000);
+    const parsedMap = parseBatchTranslationOutput(
+      rawOutput,
+      pending.map((p) => p.id)
+    );
+
+    // Self-heal any occasionally skipped cue IDs so alignment stays 100% exact
+    const missing = [];
+    for (const it of pending) {
+      const val = parsedMap.get(it.id);
+      if (val) {
+        translations[it.id] = val;
+        cacheSet(makeKey(it.text), val);
+      } else {
+        missing.push(it);
+      }
+    }
+
+    if (missing.length > 0 && missing.length <= 5) {
+      await Promise.all(
+        missing.map(async (it) => {
+          const single = await performTranslation(it.text, context, settings);
+          if (single?.ok && single.translation) {
+            translations[it.id] = single.translation;
+            cacheSet(makeKey(it.text), single.translation);
+          }
+        })
+      );
+    } else if (missing.length === pending.length) {
+      throw new Error(msg(settings, "模型返回格式异常，未能解析批量编号", "Could not parse batch cue IDs from model output"));
+    }
+
+    return {
+      ok: true,
+      translations,
+      ms: Date.now() - start,
+      engine: settings.provider,
+      model: effectiveModel
+    };
+  } catch (err) {
+    if (settings.fallbackToGoogle && settings.provider !== "google_free") {
+      try {
+        const joined = pending.map((it) => `[#${it.id}] ${it.text.replace(/\r?\n+/g, " ⏎ ")}`).join("\n");
+        const raw = await translateViaGoogleFree(joined, settings);
+        const parsed = parseBatchTranslationOutput(raw, pending.map((p) => p.id));
+        for (const it of pending) {
+          const val = parsed.get(it.id) || (await translateViaGoogleFree(it.text, settings));
+          if (val) {
+            translations[it.id] = val;
+            cacheSet(makeKey(it.text), val);
+          }
+        }
+        return {
+          ok: true,
+          translations,
+          ms: Date.now() - start,
+          engine: "google_free_fallback",
+          warning: err.message
+        };
+      } catch (_) {}
+    }
+    return {
+      ok: false,
+      error:
+        err?.name === "AbortError"
+          ? msg(settings, "批量翻译请求超时，系统将自动重试", "Batch translation timed out")
+          : err.message || String(err),
+      ms: Date.now() - start
+    };
+  }
+}
+
 async function performTranslation(text, context, settingsOverride = null) {
   const settings = settingsOverride ? { ...DEFAULT_SETTINGS, ...settingsOverride } : await getSettings();
   const normalized = (text || "").trim();
@@ -799,6 +1151,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message.type === "TRANSLATE_SUBTITLE") {
     performTranslation(message.text, message.context || []).then(sendResponse);
+    return true;
+  }
+
+  if (message.type === "TRANSLATE_BATCH") {
+    performBatchTranslation(message.items || [], message.context || [], message.settings || null).then(sendResponse);
     return true;
   }
 

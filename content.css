@@ -90,6 +90,50 @@ html.nf-ai-active .player-timedtext {
   transform: translateY(0);
 }
 
+/* Subtle whole-movie AI batch pre-translation progress pill */
+#nf-ai-batch-pill {
+  position: fixed;
+  top: 24px;
+  left: 28px;
+  z-index: 2147483646;
+  background: rgba(18, 18, 23, 0.86);
+  color: #e4e4e7;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(10px);
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 12px;
+  font-weight: 600;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  opacity: 0;
+  transform: translateY(-6px);
+  transition: opacity 200ms ease, transform 200ms ease;
+}
+
+#nf-ai-batch-pill.nf-ai-pill-show {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.nf-ai-pill-bar {
+  width: 56px;
+  height: 5px;
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.nf-ai-pill-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, #e50914, #fb7185);
+  transition: width 220ms ease;
+}
+
 /* Drag-and-drop visual banner */
 #nf-ai-drop-hint {
   position: fixed;

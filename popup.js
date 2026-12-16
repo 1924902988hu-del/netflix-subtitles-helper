@@ -5,6 +5,7 @@
 const DEFAULT_SETTINGS = {
   enabled: true,
   mode: "local", // local | ai
+  preTranslateMovie: true,
   uiLang: "auto", // auto | zh | en
   targetLang: "zh-CN",
   customTargetLang: "",
@@ -155,7 +156,12 @@ const I18N = {
     offsetShortcutTip: "看片快捷键：<kbd>G</kbd> 提前 0.5s，<kbd>H</kbd> 延后 0.5s（配 <kbd>Shift</kbd> 微调 0.1s）",
     sitesLabel: "字幕站：",
     removeSubBtn: "移除字幕",
-    aiSectionTitle: "全模型开放 · 多语种电影级语境实时意译",
+    translateLocalBtn: "🤖 这份是外语字幕？一键用 AI 批量翻译整部字幕",
+    aiSectionTitle: "全模型开放 · 整片提前批量翻译（0 延迟看片）",
+    preTranslateToggle: "⚡ 自动提前批量翻译整部影片（慢模型也 0 延迟）",
+    startBatchBtn: "🚀 立即翻译整部影片",
+    exportBilingualBtn: "💾 导出双语 .SRT",
+    exportTargetBtn: "💾 导出译文 .SRT",
     targetLangLabel: "翻译目标语言",
     optCustomLang: "✍️ 自定义语言...",
     customLangLabel: "输入目标语言名称",
@@ -212,7 +218,12 @@ const I18N = {
     offsetShortcutTip: "Hotkeys: <kbd>G</kbd> +0.5s earlier, <kbd>H</kbd> -0.5s later (hold <kbd>Shift</kbd> for 0.1s)",
     sitesLabel: "Subtitles:",
     removeSubBtn: "Remove",
-    aiSectionTitle: "ANY AI MODEL · 14+ TARGET LANGUAGES · CONTEXT-AWARE",
+    translateLocalBtn: "🤖 Foreign subtitle? Pre-translate entire file with AI",
+    aiSectionTitle: "ANY AI MODEL · FULL-MOVIE PRE-TRANSLATION (0ms LATENCY)",
+    preTranslateToggle: "⚡ Auto pre-translate full movie (0ms even on big models)",
+    startBatchBtn: "🚀 Translate Full Movie Now",
+    exportBilingualBtn: "💾 Export Bilingual .SRT",
+    exportTargetBtn: "💾 Export Translated .SRT",
     targetLangLabel: "Translate To",
     optCustomLang: "✍️ Custom language...",
     customLangLabel: "Custom Target Language",
@@ -324,6 +335,7 @@ function applyUiLanguage() {
   renderOffset(currentOffset);
   updateProviderFieldsUI(activeProvider);
   refreshLocalSubtitleStatus();
+  refreshBatchTranslationStatus();
 }
 
 function showAiStatus(kind, text) {
@@ -493,6 +505,7 @@ function collectSettings() {
     textColor: selectedColor,
     styleHint: $("styleHint").value,
     fallbackToGoogle: $("fallbackToGoogle").checked,
+    preTranslateMovie: $("preTranslateMovie").checked,
     timeOffset: currentOffset
   };
 }
@@ -539,6 +552,7 @@ function renderZipSwitcher(zipName, zipEntries, activeIdx) {
 async function refreshLocalSubtitleStatus() {
   const box = $("localStatus");
   const clearBtn = $("clearLocalBtn");
+  const aiLocalBtn = $("translateLocalWithAiBtn");
   const tab = await getActiveNetflixTab();
   if (!tab) {
     box.className = "local-status";
@@ -547,6 +561,7 @@ async function refreshLocalSubtitleStatus() {
       "Open an active Netflix playback tab first, then load or drop subtitles."
     );
     clearBtn.classList.add("hidden");
+    aiLocalBtn.classList.add("hidden");
     $("zipSwitcherBox").classList.add("hidden");
     return;
   }
@@ -559,6 +574,7 @@ async function refreshLocalSubtitleStatus() {
         `✅ Loaded: ${res.fileName} (${res.count} cues)`
       );
       clearBtn.classList.remove("hidden");
+      aiLocalBtn.classList.remove("hidden");
       renderOffset(res.timeOffset);
       renderZipSwitcher(res.zipName, res.zipEntries, res.activeZipIndex);
     } else if (res?.isWatchPage) {
@@ -568,6 +584,7 @@ async function refreshLocalSubtitleStatus() {
         "Netflix player ready: pick a file above or drop .srt/.ass/.zip onto the video!"
       );
       clearBtn.classList.add("hidden");
+      aiLocalBtn.classList.add("hidden");
       renderZipSwitcher(res.zipName, res.zipEntries, res.activeZipIndex);
     } else {
       box.className = "local-status";
@@ -576,6 +593,7 @@ async function refreshLocalSubtitleStatus() {
         "Start playing a Netflix title first, then load your subtitle."
       );
       clearBtn.classList.add("hidden");
+      aiLocalBtn.classList.add("hidden");
       $("zipSwitcherBox").classList.add("hidden");
     }
   } catch (_) {
@@ -585,7 +603,135 @@ async function refreshLocalSubtitleStatus() {
       "If you just installed/updated the extension, refresh your Netflix tab first."
     );
     clearBtn.classList.add("hidden");
+    aiLocalBtn.classList.add("hidden");
     $("zipSwitcherBox").classList.add("hidden");
+  }
+}
+
+async function refreshBatchTranslationStatus() {
+  const txtEl = $("batchStatusText");
+  const barWrap = $("batchBarWrap");
+  const barFill = $("batchBarFill");
+  const startBtn = $("startBatchBtn");
+  const expBiBtn = $("exportBilingualBtn");
+  const expTrBtn = $("exportTargetBtn");
+
+  const tab = await getActiveNetflixTab();
+  if (!tab) {
+    txtEl.textContent = t(
+      "打开 Netflix 影片播放页并开启原文字幕（如 English），插件会自动截获整部字幕并在后台提前翻完。",
+      "Open a Netflix playback tab with any source subtitle enabled to auto-capture & pre-translate the full movie."
+    );
+    barWrap.classList.add("hidden");
+    startBtn.classList.add("hidden");
+    expBiBtn.classList.add("hidden");
+    expTrBtn.classList.add("hidden");
+    return;
+  }
+
+  try {
+    const st = await chrome.tabs.sendMessage(tab.id, { type: "GET_AI_BATCH_STATUS" });
+    if (!st?.isWatchPage) {
+      txtEl.textContent = t(
+        "点开一部 Netflix 电影进入播放画面后，即可自动整片批量翻译。",
+        "Enter a Netflix movie playback screen to start full-movie pre-translation."
+      );
+      barWrap.classList.add("hidden");
+      startBtn.classList.add("hidden");
+      expBiBtn.classList.add("hidden");
+      expTrBtn.classList.add("hidden");
+      return;
+    }
+
+    if (st.running && st.total > 0) {
+      const pct = Math.round((st.done / st.total) * 100);
+      txtEl.textContent = t(
+        `⚡ 正在整片批量翻译：${st.done} / ${st.total} 句 (${pct}%) · 当前播放处优先，已翻台词 0 延迟贴嘴显示！`,
+        `⚡ Pre-translating full movie: ${st.done} / ${st.total} cues (${pct}%) · Playhead-first, 0ms latency!`
+      );
+      barFill.style.width = `${pct}%`;
+      barWrap.classList.remove("hidden");
+      startBtn.classList.add("hidden");
+      expBiBtn.classList.toggle("hidden", st.done < 5);
+      expTrBtn.classList.toggle("hidden", st.done < 5);
+      return;
+    }
+
+    if (st.total > 0 && st.done >= st.total) {
+      txtEl.textContent = t(
+        `✅ 整部影片已全部翻译完成（共 ${st.total} 句）！全程 0 延迟播放，可随时导出保存：`,
+        `✅ Entire movie translated (${st.total} cues)! Playing with 0ms latency. Export anytime:`
+      );
+      barFill.style.width = "100%";
+      barWrap.classList.remove("hidden");
+      startBtn.textContent = t("🔄 用当前模型重新整片翻译", "🔄 Re-translate Full Movie");
+      startBtn.classList.remove("hidden");
+      expBiBtn.classList.remove("hidden");
+      expTrBtn.classList.remove("hidden");
+      return;
+    }
+
+    barWrap.classList.add("hidden");
+    expBiBtn.classList.toggle("hidden", !(st.done > 0));
+    expTrBtn.classList.toggle("hidden", !(st.done > 0));
+
+    if (st.hasCapturedNetflixTrack) {
+      const langNote = st.capturedLang ? ` [${st.capturedLang}]` : "";
+      txtEl.textContent = t(
+        `🎯 已截获 Netflix 完整字幕轨${langNote}（共 ${st.capturedCount} 句）${st.lastError ? ` · 上次暂停：${st.lastError}` : ""}`,
+        `🎯 Captured Netflix full subtitle track${langNote} (${st.capturedCount} cues)${st.lastError ? ` · Error: ${st.lastError}` : ""}`
+      );
+      startBtn.textContent = t(`🚀 立即翻译整部影片（${st.capturedCount} 句）`, `🚀 Translate Full Movie (${st.capturedCount} cues)`);
+      startBtn.classList.remove("hidden");
+    } else if (st.hasLocalCues) {
+      txtEl.textContent = t(
+        `📄 可直接对已加载的本地字幕（${st.localCount} 句）进行整片 AI 批量翻译：`,
+        `📄 Ready to batch-translate loaded local subtitle (${st.localCount} cues):`
+      );
+      startBtn.textContent = t(`🚀 批量翻译整份字幕（${st.localCount} 句）`, `🚀 Pre-Translate Loaded File (${st.localCount} cues)`);
+      startBtn.classList.remove("hidden");
+    } else {
+      txtEl.textContent = t(
+        "💡 在 Netflix 播放画面右下角开启或切换一次原文字幕（如 English），即可自动截获整部电影字幕并开始整片预译！",
+        "💡 Select or toggle a source subtitle (e.g. English) in Netflix's bottom-right menu to auto-capture & pre-translate the whole movie!"
+      );
+      startBtn.classList.add("hidden");
+    }
+  } catch (_) {
+    txtEl.textContent = t(
+      "请先刷新一下 Netflix 播放页（Cmd/Ctrl+R）以启用整片字幕捕获。",
+      "Refresh your Netflix playback tab once to activate full-movie track capture."
+    );
+    barWrap.classList.add("hidden");
+    startBtn.classList.add("hidden");
+    expBiBtn.classList.add("hidden");
+    expTrBtn.classList.add("hidden");
+  }
+}
+
+async function triggerDownloadSrt(bilingual) {
+  const tab = await getActiveNetflixTab();
+  if (!tab) return;
+  try {
+    const res = await chrome.tabs.sendMessage(tab.id, {
+      type: "EXPORT_TRANSLATED_SRT",
+      bilingual
+    });
+    if (!res?.ok || !res.srt) {
+      showAiStatus("err", t("❌ 暂无可导出的已翻译字幕", "❌ No translated subtitles available to export yet"));
+      return;
+    }
+    const blob = new Blob(["\uFEFF" + res.srt], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = res.fileName || "Netflix-AI-Subtitles.srt";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  } catch (err) {
+    showAiStatus("err", `❌ ${err.message}`);
   }
 }
 
@@ -658,6 +804,7 @@ async function init() {
   $("provider").value = PRESETS[cfg.provider] ? cfg.provider : "gemini";
   $("styleHint").value = cfg.styleHint || "natural";
   $("fallbackToGoogle").checked = Boolean(cfg.fallbackToGoogle);
+  $("preTranslateMovie").checked = cfg.preTranslateMovie !== false;
   $("displayMode").value = cfg.displayMode || "zh_only";
   $("fontSize").value = cfg.fontSize || 30;
   $("fontSizeVal").textContent = `${$("fontSize").value}px`;
@@ -882,6 +1029,58 @@ $("fetchModelsBtn").addEventListener("click", async () => {
 $("enabled").addEventListener("change", () => saveSettings(true));
 $("displayMode").addEventListener("change", () => saveSettings(true));
 $("fallbackToGoogle").addEventListener("change", () => saveSettings(true));
+$("preTranslateMovie").addEventListener("change", async () => {
+  await saveSettings(true);
+  setTimeout(refreshBatchTranslationStatus, 250);
+});
+
+$("startBatchBtn").addEventListener("click", async () => {
+  await saveSettings(true);
+  const tab = await getActiveNetflixTab();
+  if (!tab) return;
+  try {
+    const res = await chrome.tabs.sendMessage(tab.id, {
+      type: "START_WHOLE_MOVIE_TRANSLATION",
+      force: true
+    });
+    if (!res?.ok && res?.error) {
+      showAiStatus("err", `❌ ${res.error}`);
+    }
+    refreshBatchTranslationStatus();
+  } catch (err) {
+    showAiStatus("err", `❌ ${err.message}`);
+  }
+});
+
+$("translateLocalWithAiBtn").addEventListener("click", async () => {
+  setMode("ai", true);
+  $("preTranslateMovie").checked = true;
+  await saveSettings(true);
+  const tab = await getActiveNetflixTab();
+  if (!tab) return;
+  try {
+    const res = await chrome.tabs.sendMessage(tab.id, {
+      type: "START_WHOLE_MOVIE_TRANSLATION",
+      source: "local",
+      force: true
+    });
+    if (!res?.ok && res?.error) {
+      showAiStatus("err", `❌ ${res.error}`);
+    }
+    refreshBatchTranslationStatus();
+  } catch (err) {
+    showAiStatus("err", `❌ ${err.message}`);
+  }
+});
+
+$("exportBilingualBtn").addEventListener("click", () => triggerDownloadSrt(true));
+$("exportTargetBtn").addEventListener("click", () => triggerDownloadSrt(false));
+
+setInterval(() => {
+  if (currentMode === "ai") {
+    refreshBatchTranslationStatus();
+  }
+}, 900);
 
 $("fontSize").addEventListener("input", (e) => {
   $("fontSizeVal").textContent = `${e.target.value}px`;

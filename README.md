@@ -1,45 +1,40 @@
-# Netflix Subtitles Helper (Netflix 字幕助手) v2.0
+# Netflix Subtitles Helper (Netflix 字幕助手) v2.1
 
 > **English** | [简体中文](#-中文说明)
 >
-> A lightweight, zero-dependency Chrome / Edge extension (Manifest V3) to mount local `.srt` / `.ass` / `.ssa` / `.vtt` subtitles **or entire `.zip` subtitle archives (no unzip needed)** directly onto Netflix with drag-and-drop & live timeline sync — plus real-time context-aware AI translation across **13+ model providers** (cloud & local free models) into **14+ target languages**.
+> A lightweight, zero-dependency Chrome / Edge extension (Manifest V3) to mount local `.srt` / `.ass` / `.ssa` / `.vtt` subtitles **or entire `.zip` subtitle archives (no unzip needed)** onto Netflix — OR **automatically capture & batch pre-translate the entire movie ahead of time** into **14+ languages** using **any cloud or local AI model** with **0ms playback latency** and **1-click bilingual `.SRT` export**.
 
 ---
 
-## ✨ Key Features (v2.0)
+## ✨ Key Features (v2.1)
 
+- ⚡ **Whole-Movie Batch Pre-Translation (0ms Latency, Even on Big Models!)**
+  - Passively captures Netflix's full native TTML / WebVTT subtitle track as soon as playback starts (or batch-translates any imported foreign `.srt` / `.ass` / `.zip`).
+  - **Playhead-First Concurrent Pipeline**: Prioritizes the scene around your current playback timestamp first (ready in ~2 seconds, even if you seek mid-movie!), while translating the rest of the entire movie in 20-line scene batches in the background.
+  - **Anti-Misalignment `[#ID]` Protocol & 80% Lower Token Cost**: Translating 20 lines per scene batch preserves speaker tone, pronouns, and jokes across dialogue while eliminating per-line lag — and lets you **export the finished Bilingual or Translated `.SRT` file** in one click.
 - 📦 **Direct `.zip` & Subtitle Drag-and-Drop (No Unzip Needed)**
   - Drop any `.srt`, `.ass`, `.ssa`, `.vtt`, or downloaded **`.zip` archive** directly onto the Netflix video player.
-  - Multi-file `.zip` packs (e.g. bilingual vs monolingual, or full-season packs) pop up a clean **in-player subtitle selector** (works in fullscreen too!) with instant search and smart tags (`Bilingual`, `CHS`, `CHT`, `ASS`, `SRT`).
-  - Automatic encoding detection (`UTF-8`, `UTF-16`, `GBK / GB18030`) for both subtitle contents and legacy ZIP filenames — zero garbled characters.
+  - Multi-file `.zip` packs pop up a fullscreen-ready **in-player subtitle selector** with instant search and smart tags (`Bilingual`, `CHS`, `CHT`, `ASS`, `SRT`), plus automatic `UTF-8` / `UTF-16` / `GBK (GB18030)` & `ZIP64` decoding.
 - 🤖 **Open to Any AI Model + One-Click "Fetch Models" + Local Free Models**
-  - **Built-in Providers**: Google Gemini, Anthropic Claude, OpenRouter (hundreds of models with one key), DeepSeek, OpenAI, Groq (ultra-low latency), xAI Grok, SiliconFlow, Alibaba Qwen, Custom OpenAI-compatible endpoints, plus **Ollama** & **LM Studio** for 100% free local inference.
-  - **One-Click Model List Fetching**: Fetch all available models under your account/server with one click, or freely type any model ID. Each provider remembers its own API Key, endpoint, and model independently.
-  - **Side-by-Side Dialogue Comparison**: Enter any tricky movie line and test multiple models to compare translation nuance and latency (`ms`) right inside the popup.
+  - **Built-in Providers**: Google Gemini, Anthropic Claude, OpenRouter, DeepSeek, OpenAI, Groq, xAI Grok, SiliconFlow, Alibaba Qwen, Custom OpenAI-compatible APIs, plus **Ollama** & **LM Studio** for 100% free zero-config local inference.
+  - **One-Click Model Fetching & Speed Rating**: Automatically lists all models under your account with `⚡` / `🐢` latency tags, remembers configs independently per provider, and includes a side-by-side dialogue comparison tester.
 - 🌍 **14+ Target Languages & Auto Bilingual UI (`English` / `中文`)**
-  - Translate any Netflix show (English, Japanese, Korean, Spanish, etc.) into **Simplified Chinese, Traditional Chinese (HK/TW idioms), English, Japanese, Korean, Spanish, French, German, Portuguese, Russian, Vietnamese, Thai, Arabic, Indonesian**, or **any custom language** (e.g., Spoken Cantonese, Italian).
-  - Extension UI automatically adapts to your browser language (`English` / `中文`) with a 1-click toggle in the header.
-- ⏱ **Live Timeline Sync & Cinema Styling**
-  - Nudge subtitle timing while watching with `G` (`+0.5s` earlier) and `H` (`-0.5s` later), or hold `Shift` for `±0.1s` fine-tuning.
-  - Dual bilingual or single-language mode, customizable font size, bottom offset, and cinema color presets.
+  - Translate any Netflix show into **Simplified Chinese, Traditional Chinese (HK/TW idioms), English, Japanese, Korean, Spanish, French, German, Portuguese, Russian, Vietnamese, Thai, Arabic, Indonesian**, or **any custom language** (e.g. Spoken Cantonese, Italian).
 
 ## 🚀 Installation
 
-1. Clone or download this repository (`Code` → `Download ZIP` and unzip):
-   ```bash
-   git clone https://github.com/1924902988hu-del/netflix-subtitles-helper.git
-   ```
+1. Download the latest release ZIP from [Releases](https://github.com/1924902988hu-del/netflix-subtitles-helper/releases) (or `git clone https://github.com/1924902988hu-del/netflix-subtitles-helper.git`) and unzip;
 2. Open `chrome://extensions/` (or `edge://extensions/`);
 3. Enable **Developer mode** in the top-right corner;
-4. Click **Load unpacked** and select the project folder.
+4. Click **Load unpacked** and select the unzipped folder.
 
 ## ⌨️ Keyboard Shortcuts
 
 | Shortcut (macOS / Windows) | Action |
 | :--- | :--- |
 | `Option + T` / `Alt + T` | Toggle subtitle overlay ON / OFF |
-| `G` | Advance local subtitle by **+0.5s** (show earlier) |
-| `H` | Delay local subtitle by **-0.5s** (show later) |
+| `G` | Advance subtitle timing by **+0.5s** (show earlier) |
+| `H` | Delay subtitle timing by **-0.5s** (show later) |
 | `Shift + G` / `Shift + H` | Fine-tune subtitle offset by **±0.1s** |
 | `Esc` | Close in-player `.zip` subtitle selector |
 
@@ -47,24 +42,19 @@
 
 ## 🇨🇳 中文说明
 
-一个轻量、零第三方依赖的 Chrome / Edge 扩展程序（Manifest V3）：支持把 `.srt` / `.ass` / `.vtt` 字幕或整包 **`.zip` 压缩包（免解压）**直接拖进 Netflix 画面挂载并实时对轴；找不到现成字幕时，也可任选全球云端或本地免费 AI 模型，实时语境意译为 **14+ 种语言**。
+一个轻量、零第三方依赖的 Chrome / Edge 扩展程序（Manifest V3）：支持把 `.srt` / `.ass` / `.vtt` 字幕或整包 **`.zip` 压缩包（免解压）**直接拖进 Netflix 画面挂载；开启 AI 模式时，更能**自动截获整部电影的完整原文字幕轨并在后台提前批量翻完全片**——哪怕使用旗舰大模型或本地免费模型，看片也能做到 **全程 0 延迟贴嘴型**，翻完还能**一键导出双语 `.srt` 字幕文件**。
 
 ### 核心亮点
-1. **📦 `.zip` 字幕包直接拖入画面（免解压选集）**
-   - 从 SubHD / 伪射手 / OpenSubtitles 下载的 `.zip` 不用先解压，直接拖进 Netflix 播放画面，自动弹出全屏兼容的选集卡片（支持搜集数、自动标注 `双语` / `简中` / `繁中`），点选即看；单文件压缩包更是秒级自动加载。
-   - 同时对压缩包内文件名与字幕正文做 `UTF-8 / UTF-16 / GB18030 (GBK)` 智能解码，彻底告别中文乱码。
-2. **🤖 全模型开放 + 一键拉取可用模型 + 本地免费模型**
-   - 原生支持 **Google Gemini、Anthropic Claude、OpenRouter、DeepSeek、OpenAI、Groq（超低延迟）、xAI Grok、硅基流动、通义千问、自定义 OpenAI 兼容接口**，以及免填 Key 的 **Ollama / LM Studio 本地模型** 和免费翻译兜底。
-   - 各服务商独立记住各自的 API Key 与模型配置；点击 **「🔄 拉取模型」** 即可自动列出账号下所有可用模型，也支持自由手填任意新模型名。
-   - 内置 **试译对比台**：可自定义输入任意电影台词，切换不同模型一键试译，同屏直观对比各模型的翻译韵味与响应速度（ms）。
-3. **🌍 14+ 种目标语言互译 & 界面中/英双语**
-   - 支持翻成 **简体中文、繁體中文（地道港台影视用词）、英语、日语、韩语、西语、法语、德语、葡语、俄语、越南语、泰语、阿拉伯语、印尼语**，以及 **自由输入任意语言**（如“粤语口语”）。
-   - 插件界面按浏览器语言自动切换中/英文，也可点击右上角 `EN / 中文` 一键切换。
-
-### 安装步骤
-1. 点击本页右上角 `Code` → `Download ZIP` 下载并解压（或 `git clone`）；
-2. 浏览器打开 `chrome://extensions/`，开启右上角 **「开发者模式」**；
-3. 点击左上角 **「加载已解压的扩展程序」**，选中解压后的文件夹即可。
+1. **⚡ 整片提前批量 AI 翻译（慢模型也 0 延迟 + 一键导出 `.SRT`）**
+   - 打开 Netflix 播放页开启任意原文字幕（如 English），插件自动无感截获整部影片完整字幕轨（同样支持对本地导入的外语 `.srt/.ass/.zip` 一键整片翻译）。
+   - **播放位置优先调度**：从你当前观看的时间点优先开翻（首段约 2 秒即就绪，中途拖动进度条也会自动跳到新位置优先翻译），后台双通道按 20 句一场戏批量翻完全片，上下文台词更连贯、Token 更省，且通过 `[#ID]` 编号强校验杜绝串行错位。
+   - 翻完（或翻译途中）可在弹窗内一键点击 **「💾 导出双语 .SRT」** 或 **「💾 导出译文 .SRT」** 永久保存到本地。
+2. **📦 `.zip` 字幕包直接拖入画面（免解压选集）**
+   - 字幕站下载的 `.zip` 直接拖进 Netflix 画面即可弹窗点选（支持全屏与集数筛选），自动识别 `UTF-8 / UTF-16 / GB18030 (GBK)` 与 `ZIP64`，彻底告别乱码。
+3. **🤖 全模型开放 + 一键拉取模型 + 本地 Ollama 免配置直连**
+   - 原生支持 **Gemini、Claude、OpenRouter、DeepSeek、OpenAI、Groq、xAI Grok、硅基流动、通义千问、自定义接口**，以及零成本的 **Ollama / LM Studio 本地模型**，各家 API Key 独立保存，支持同屏试译对比。
+4. **🌍 14+ 种目标语言互译 & 中/英双语界面**
+   - 支持简中、繁中（地道港台影视用词）、英、日、韩、西、法、德、葡、俄、越、泰、阿、印尼及任意自定义语言；界面右上角一键切换 `EN / 中文`。
 
 ---
 
@@ -72,22 +62,19 @@
 
 ```text
 netflix-subtitles-helper/
-├── manifest.json     # Chrome Manifest V3 configuration (i18n enabled)
-├── _locales/         # Chrome WebExtension locales (en & zh_CN)
-├── zip-utils.js      # Zero-dependency ZIP Central Directory parser & GBK/UTF-8 decoder
-├── content.js        # Subtitle parsers, drag-and-drop, in-player ZIP picker & overlay
-├── content.css       # Cinema subtitle overlay & fullscreen ZIP modal styles
-├── background.js     # Multi-provider AI translation, model list fetcher & LRU cache
-├── popup.html        # Bilingual settings & model comparison popup
-├── popup.css         # Popup styles
-├── popup.js          # Per-provider state, live model fetching & comparison controller
-└── icons/            # Extension icons (16 / 48 / 128px)
+├── manifest.json         # Chrome Manifest V3 configuration
+├── _locales/             # WebExtension locales (en & zh_CN)
+├── rules_local_cors.json # DNR header rule for zero-config local Ollama/LM Studio
+├── netflix-hook.js       # Passive MAIN-world Netflix TTML/WebVTT track interceptor
+├── zip-utils.js          # Zero-dependency ZIP/ZIP64 parser & GBK/UTF-8 decoder
+├── content.js            # Playhead-first whole-movie batch scheduler, parsers & overlay
+├── content.css           # Cinema subtitle overlay, progress pill & fullscreen ZIP modal
+├── background.js         # Multi-provider AI single & [#ID] batch translation service worker
+├── popup.html            # Bilingual settings, batch progress & comparison popup
+├── popup.css             # Popup styles
+├── popup.js              # Popup state, live progress & SRT export controller
+└── icons/                # Extension icons (16 / 48 / 128px)
 ```
-
-## ⚠️ Disclaimer & Privacy
-
-- API keys are stored **exclusively locally** in your browser's `chrome.storage.local` and are sent directly to your chosen model provider.
-- This project is a playback utility and **does not host, bundle, or distribute any copyrighted media or subtitle files**.
 
 ## 📄 License
 

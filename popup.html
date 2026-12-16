@@ -45,6 +45,10 @@
 
       <div id="localStatus" class="local-status"></div>
 
+      <button type="button" id="translateLocalWithAiBtn" class="btn btn-secondary btn-full hidden" data-i18n="translateLocalBtn">
+        🤖 这份是外语字幕？一键用 AI 批量翻译整部字幕
+      </button>
+
       <!-- ZIP Multi-file quick switcher -->
       <div id="zipSwitcherBox" class="zip-switcher hidden">
         <div class="range-header">
@@ -80,7 +84,24 @@
 
     <!-- Mode 2: Multi-Model & Multi-Language Real-Time AI Translation -->
     <section class="card hidden" id="panel-ai">
-      <div class="section-title" data-i18n="aiSectionTitle">全模型开放 · 多语种电影级语境实时意译</div>
+      <div class="section-title" data-i18n="aiSectionTitle">全模型开放 · 整片提前批量翻译（0 延迟看片）</div>
+
+      <!-- Whole-Movie Batch Pre-Translation Box -->
+      <div class="batch-box" id="batchMovieBox">
+        <label class="check-row check-row-strong">
+          <input type="checkbox" id="preTranslateMovie" />
+          <span data-i18n="preTranslateToggle">⚡ 自动提前批量翻译整部影片（慢模型也 0 延迟）</span>
+        </label>
+        <div id="batchStatusText" class="batch-status-text"></div>
+        <div id="batchBarWrap" class="batch-bar-wrap hidden">
+          <div id="batchBarFill" class="batch-bar-fill"></div>
+        </div>
+        <div class="batch-actions" id="batchActionsRow">
+          <button type="button" id="startBatchBtn" class="btn-mini btn-mini-primary hidden" data-i18n="startBatchBtn">🚀 立即翻译整部影片</button>
+          <button type="button" id="exportBilingualBtn" class="btn-mini hidden" data-i18n="exportBilingualBtn">💾 导出双语 .SRT</button>
+          <button type="button" id="exportTargetBtn" class="btn-mini hidden" data-i18n="exportTargetBtn">💾 导出译文 .SRT</button>
+        </div>
+      </div>
 
       <div class="grid-2">
         <div class="field">
