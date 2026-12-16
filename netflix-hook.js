@@ -21,7 +21,7 @@
 
   function looksLikeSubtitleBody(text) {
     if (!text || text.length < 40 || text.length > MAX_SUBTITLE_BYTES) return false;
-    const head = text.slice(0, 320);
+    const head = text.slice(0, 2048);
     if (!looksLikeSubtitlePrefix(head)) return false;
     if (head.includes("WEBVTT")) return text.includes("-->");
     return /<p\b[^>]*\bbegin\s*=/i.test(text);
@@ -30,7 +30,7 @@
   function inspectBufferAsSubtitle(buf) {
     if (!buf || buf.byteLength < 40 || buf.byteLength > MAX_SUBTITLE_BYTES) return null;
     const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
-    const headStr = new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(0, Math.min(320, bytes.byteLength)));
+    const headStr = new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(0, Math.min(2048, bytes.byteLength)));
     if (!looksLikeSubtitlePrefix(headStr)) return null;
     const fullText = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
     return looksLikeSubtitleBody(fullText) ? fullText : null;
@@ -132,6 +132,20 @@
         } else if (rType === "arraybuffer" && this.response instanceof ArrayBuffer) {
           const subText = inspectBufferAsSubtitle(this.response);
           if (subText) publishTrack(this.__nfSubUrl, subText);
+        } else if (
+          rType === "blob" &&
+          this.response instanceof Blob &&
+          this.response.size >= 40 &&
+          this.response.size <= MAX_SUBTITLE_BYTES
+        ) {
+          const url = this.__nfSubUrl;
+          this.response
+            .arrayBuffer()
+            .then((buf) => {
+              const subText = inspectBufferAsSubtitle(buf);
+              if (subText) publishTrack(url, subText);
+            })
+            .catch(() => {});
         }
       } catch (_) {}
     });

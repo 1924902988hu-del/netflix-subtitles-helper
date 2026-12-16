@@ -285,6 +285,22 @@ async function savePersistedMoviePatch(movieKey, patchTranslations = {}, glossar
   });
 }
 
+async function deletePersistedMovie(movieKey) {
+  if (!movieKey) return { ok: true };
+  const db = await openMovieDb();
+  if (!db) return { ok: true };
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction("movies", "readwrite");
+      tx.objectStore("movies").delete(movieKey);
+      tx.oncomplete = () => resolve({ ok: true });
+      tx.onerror = () => resolve({ ok: true });
+    } catch (_) {
+      resolve({ ok: true });
+    }
+  });
+}
+
 async function clearPersistedMovies() {
   const db = await openMovieDb();
   if (!db) return { ok: true };
@@ -448,11 +464,13 @@ function parseBatchTranslationOutput(rawOutput, expectedIds) {
   cleaned = cleaned.replace(/^```[\s\S]*?\n|```$/g, "").trim();
 
   const map = new Map();
-  const regex = /^\s*\[?#(\d+)\]?[:：.\s-]*([\s\S]*?)(?=^\s*\[?#\d+\]?[:：.\s-]|\s*$)/gm;
+  // Note: avoid /m flag so '$' strictly matches end-of-string, and never eat leading speaker dashes ('- ')!
+  const regex =
+    /(?:^|\r?\n)[ \t]*(?:\[\s*#(\d+)\s*\][ \t]*[:：]?|#(\d+)\b[ \t]*[:：.]?)[ \t]*([\s\S]*?)(?=\r?\n[ \t]*(?:\[\s*#\d+\s*\]|#\d+\b)|$)/g;
   let m;
   while ((m = regex.exec(cleaned)) !== null) {
-    const id = Number(m[1]);
-    const val = cleanTranslation(String(m[2] || "").replace(/\s*⏎\s*/g, "\n"));
+    const id = Number(m[1] ?? m[2]);
+    const val = cleanTranslation(String(m[3] || "").replace(/\s*⏎\s*/g, "\n"));
     if (!Number.isNaN(id) && val) {
       map.set(id, val);
     }
@@ -513,6 +531,9 @@ function normalizeOpenAIBase(rawBase, provider) {
 
 // ---------------- Unified Raw Model Request ----------------
 
+const geminiNoThinkingConfigModels = new Set();
+const openAiReasoningParamModels = new Set();
+
 async function requestRawModelText(systemPrompt, userPrompt, settings, maxTokens = 200, timeoutMs = 10000) {
   const provider = settings.provider || "gemini";
   const preset = PROVIDER_PRESETS[provider] || PROVIDER_PRESETS.custom;
@@ -521,14 +542,18 @@ async function requestRawModelText(systemPrompt, userPrompt, settings, maxTokens
     const model = (settings.model || "gemini-2.5-flash").trim().replace(/^models\//, "");
     const baseUrl = resolveRawBaseUrl(settings).replace(/\/+$/, "");
     const url = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(settings.apiKey.trim())}`;
+    const generationConfig = {
+      temperature: 0.3,
+      maxOutputTokens: maxTokens
+    };
+    if (!geminiNoThinkingConfigModels.has(model)) {
+      // Gemini 2.5 Pro requires thinkingBudget >= 128; Flash/Flash-Lite support 0 for instant non-thinking output
+      generationConfig.thinkingConfig = { thinkingBudget: model.includes("2.5-pro") ? 128 : 0 };
+    }
     const body = {
       system_instruction: { parts: [{ text: systemPrompt }] },
       contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-      generationConfig: {
-        temperature: 0.3,
-        maxOutputTokens: maxTokens,
-        thinkingConfig: { thinkingBudget: 0 }
-      }
+      generationConfig
     };
     let res = await fetchWithTimeout(
       url,
@@ -538,24 +563,13 @@ async function requestRawModelText(systemPrompt, userPrompt, settings, maxTokens
     if (res.status === 400) {
       const errText = await res.text();
       if (errText.includes("thinkingConfig") || errText.includes("thinkingBudget")) {
-        if (model.includes("2.5-pro")) {
-          body.generationConfig.thinkingConfig = { thinkingBudget: 128 };
-        } else {
-          delete body.generationConfig.thinkingConfig;
-        }
+        geminiNoThinkingConfigModels.add(model);
+        delete body.generationConfig.thinkingConfig;
         res = await fetchWithTimeout(
           url,
           { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
           timeoutMs
         );
-        if (res.status === 400 && body.generationConfig.thinkingConfig) {
-          delete body.generationConfig.thinkingConfig;
-          res = await fetchWithTimeout(
-            url,
-            { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
-            timeoutMs
-          );
-        }
       } else {
         throw new Error(`Gemini HTTP 400: ${errText.slice(0, 180)}`);
       }
@@ -627,13 +641,19 @@ async function requestRawModelText(systemPrompt, userPrompt, settings, maxTokens
     { role: "system", content: systemPrompt },
     { role: "user", content: userPrompt }
   ];
-  let body = { model, temperature: 0.3, max_tokens: maxTokens, messages };
-  if (provider === "openrouter" || baseUrl.includes("openrouter.ai")) {
-    body.provider = { sort: "throughput" };
-  }
-  if (model.toLowerCase().includes("qwen3") && ["qwen", "siliconflow", "ollama", "custom"].includes(provider)) {
-    body.enable_thinking = false;
-    if (provider === "ollama") body.think = false;
+  const modelParamKey = `${provider}:${model}`;
+  let body = openAiReasoningParamModels.has(modelParamKey)
+    ? { model, max_completion_tokens: Math.round(maxTokens * 1.4), messages }
+    : { model, temperature: 0.3, max_tokens: maxTokens, messages };
+
+  if (!openAiReasoningParamModels.has(modelParamKey)) {
+    if (provider === "openrouter" || baseUrl.includes("openrouter.ai")) {
+      body.provider = { sort: "throughput" };
+    }
+    if (model.toLowerCase().includes("qwen3") && ["qwen", "siliconflow", "ollama", "custom"].includes(provider)) {
+      body.enable_thinking = false;
+      if (provider === "ollama") body.think = false;
+    }
   }
 
   let res = await fetchWithTimeout(
@@ -650,6 +670,7 @@ async function requestRawModelText(systemPrompt, userPrompt, settings, maxTokens
       errText.includes("think") ||
       errText.includes("provider")
     ) {
+      openAiReasoningParamModels.add(modelParamKey);
       body = { model, max_completion_tokens: Math.round(maxTokens * 1.4), messages };
       res = await fetchWithTimeout(
         `${baseUrl}/chat/completions`,
@@ -894,6 +915,7 @@ async function performBatchTranslation(items, context = [], glossary = null, mov
 
   try {
     if (settings.provider === "google_free" || (preset.requiresKey && !hasKey && settings.fallbackToGoogle)) {
+      const fbKey = (txt) => `google_free|google-gtx|${target.code}|${settings.styleHint}|${txt.trim()}`;
       const joined = pending.map((it) => `[#${it.id}] ${it.text.replace(/\r?\n+/g, " ⏎ ")}`).join("\n");
       const raw = await translateViaGoogleFree(joined, settings);
       const parsed = parseBatchTranslationOutput(raw, pending.map((p) => p.id));
@@ -901,10 +923,12 @@ async function performBatchTranslation(items, context = [], glossary = null, mov
         const val = parsed.get(it.id) || (await translateViaGoogleFree(it.text, settings));
         if (val) {
           translations[it.id] = val;
-          cacheSet(makeKey(it.text), val);
+          cacheSet(fbKey(it.text), val);
         }
       }
-      if (movieKey) await savePersistedMoviePatch(movieKey, translations, glossary);
+      if (movieKey && (settings.provider === "google_free" || movieKey.includes("google_free:google-gtx"))) {
+        await savePersistedMoviePatch(movieKey, translations, glossary);
+      }
       return { ok: true, translations, ms: Date.now() - start, engine: "google_free" };
     }
 
@@ -960,6 +984,7 @@ async function performBatchTranslation(items, context = [], glossary = null, mov
   } catch (err) {
     if (settings.fallbackToGoogle && settings.provider !== "google_free") {
       try {
+        const fbKey = (txt) => `google_free|google-gtx|${target.code}|${settings.styleHint}|${txt.trim()}`;
         const joined = pending.map((it) => `[#${it.id}] ${it.text.replace(/\r?\n+/g, " ⏎ ")}`).join("\n");
         const raw = await translateViaGoogleFree(joined, settings);
         const parsed = parseBatchTranslationOutput(raw, pending.map((p) => p.id));
@@ -967,10 +992,10 @@ async function performBatchTranslation(items, context = [], glossary = null, mov
           const val = parsed.get(it.id) || (await translateViaGoogleFree(it.text, settings));
           if (val) {
             translations[it.id] = val;
-            cacheSet(makeKey(it.text), val);
+            cacheSet(fbKey(it.text), val);
           }
         }
-        if (movieKey) await savePersistedMoviePatch(movieKey, translations, glossary);
+        // Do not overwrite the paid AI model's persistent IndexedDB movieKey with temporary error-fallback text
         return {
           ok: true,
           translations,
@@ -1022,7 +1047,7 @@ async function performTranslation(text, context, settingsOverride = null, glossa
         result = await translateViaGoogleFree(normalized, settings);
       } else if (preset.requiresKey && !hasKey) {
         if (settings.fallbackToGoogle && !settingsOverride) {
-          usedEngine = "google_free";
+          usedEngine = "google_free_fallback";
           result = await translateViaGoogleFree(normalized, settings);
         } else {
           throw new Error(msg(settings, "请先在插件弹窗中填写 API Key", "Please enter an API Key in the extension popup"));
@@ -1038,7 +1063,7 @@ async function performTranslation(text, context, settingsOverride = null, glossa
         result = cleanTranslation(raw);
       }
 
-      if (result && !settingsOverride) {
+      if (result && !settingsOverride && usedEngine === settings.provider) {
         cacheSet(cacheKey, result);
       }
       return {
@@ -1055,7 +1080,7 @@ async function performTranslation(text, context, settingsOverride = null, glossa
         try {
           const fb = await translateViaGoogleFree(normalized, settings);
           if (fb) {
-            cacheSet(cacheKey, fb);
+            cacheSet(`google_free|google-gtx|${target.code}|${settings.styleHint}|${normalized}`, fb);
             return {
               ok: true,
               translation: fb,
@@ -1110,6 +1135,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message.type === "BUILD_MOVIE_GLOSSARY") {
     buildMovieGlossary(message.terms || [], message.movieKey || "", message.settings || null).then(sendResponse);
+    return true;
+  }
+
+  if (message.type === "DELETE_PERSISTED_MOVIE") {
+    deletePersistedMovie(message.movieKey || "").then(sendResponse);
     return true;
   }
 

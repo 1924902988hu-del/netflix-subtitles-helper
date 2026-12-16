@@ -1104,7 +1104,7 @@ document.querySelectorAll(".btn-chip").forEach((btn) => {
 let autoSaveTimer = null;
 function scheduleAutoSave() {
   clearTimeout(autoSaveTimer);
-  autoSaveTimer = setTimeout(() => saveSettings(true), 180);
+  autoSaveTimer = setTimeout(() => saveSettings(true), 420);
 }
 
 $("targetLang").addEventListener("change", () => {
@@ -1115,9 +1115,13 @@ $("customTargetLang").addEventListener("input", () => {
   updateStylePreview();
   scheduleAutoSave();
 });
+$("customTargetLang").addEventListener("change", () => saveSettings(true));
 $("apiKey").addEventListener("input", scheduleAutoSave);
+$("apiKey").addEventListener("change", () => saveSettings(true));
 $("model").addEventListener("input", scheduleAutoSave);
+$("model").addEventListener("change", () => saveSettings(true));
 $("apiBaseUrl").addEventListener("input", scheduleAutoSave);
+$("apiBaseUrl").addEventListener("change", () => saveSettings(true));
 $("styleHint").addEventListener("change", () => saveSettings(true));
 
 $("provider").addEventListener("change", (e) => {

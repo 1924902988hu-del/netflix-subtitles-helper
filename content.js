@@ -68,6 +68,7 @@
   let dockMetaTextEl = null;
   let dockExportBtn = null;
   let dockOpen = false;
+  let dockHovered = false;
   let dockHideTimer = null;
   let toastTimer = null;
   let pillHideTimer = null;
@@ -258,6 +259,8 @@
     return decodeXmlEntities(
       raw
         .replace(/^\uFEFF/, "")
+        .replace(/<rt\b[^>]*>[\s\S]*?<\/rt>/gi, "")
+        .replace(/<rp\b[^>]*>[\s\S]*?<\/rp>/gi, "")
         .replace(/<br\s*\/?>/gi, "\n")
         .replace(/\\N|\\n/g, "\n")
         .replace(/\\h/g, " ")
@@ -319,22 +322,46 @@
   }
 
   function parseSrtOrVtt(content) {
-    const normalized = content.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
-    const blocks = normalized.split(/\n{2,}/);
+    const lines = content.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n");
     const cues = [];
     const timeRegex = /(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})/;
 
-    for (const block of blocks) {
-      const lines = block.split("\n");
-      const timeIdx = lines.findIndex((l) => timeRegex.test(l));
-      if (timeIdx === -1) continue;
-      const m = lines[timeIdx].match(timeRegex);
-      if (!m) continue;
+    let i = 0;
+    while (i < lines.length) {
+      const trimmed = lines[i].trim();
+      // Skip WebVTT NOTE / STYLE metadata blocks
+      if (/^(NOTE|STYLE)(\s|$)/i.test(trimmed)) {
+        i++;
+        while (i < lines.length && lines[i].trim() !== "") i++;
+        continue;
+      }
+      const m = lines[i].match(timeRegex);
+      if (!m) {
+        i++;
+        continue;
+      }
       const start = parseTimestampToSec(m[1]);
       const end = parseTimestampToSec(m[2]);
-      if (Number.isNaN(start) || Number.isNaN(end) || end <= start) continue;
-      const text = cleanCueText(lines.slice(timeIdx + 1).join("\n"));
-      if (text) cues.push({ start, end, text });
+      i++;
+      const textLines = [];
+      while (i < lines.length) {
+        const cur = lines[i];
+        if (cur.trim() === "") {
+          i++;
+          break;
+        }
+        if (timeRegex.test(cur)) break;
+        if (/^\d+$/.test(cur.trim()) && i + 1 < lines.length && timeRegex.test(lines[i + 1])) {
+          i++;
+          break;
+        }
+        textLines.push(cur);
+        i++;
+      }
+      if (!Number.isNaN(start) && !Number.isNaN(end) && end > start) {
+        const text = cleanCueText(textLines.join("\n"));
+        if (text) cues.push({ start, end, text });
+      }
     }
     cues.sort((a, b) => a.start - b.start);
     return cues;
@@ -405,7 +432,7 @@
 
   function parseSubtitleContent(fileName, textContent) {
     const lower = (fileName || "").toLowerCase();
-    if (/<tt[\s>]/i.test(textContent.slice(0, 500))) {
+    if (/<tt[\s>]/i.test(textContent.slice(0, 2048))) {
       const { cues } = parseNetflixTtml(textContent);
       if (cues.length > 0) return cues;
     }
@@ -467,10 +494,18 @@
 
   // ---------------- Whole-Movie Playhead-First Batch Pre-Translation + IndexedDB + Glossary ----------------
 
+  function providerRequiresApiKey(provider) {
+    return !["ollama", "lmstudio", "custom", "google_free"].includes(provider || "gemini");
+  }
+
   function computeAiSettingsSignature() {
+    const hasKey = Boolean(settings.apiKey && settings.apiKey.trim());
+    const effectiveEngine =
+      providerRequiresApiKey(settings.provider) && !hasKey && settings.fallbackToGoogle
+        ? "google_free:google-gtx"
+        : `${settings.provider}:${settings.model}`;
     return [
-      settings.provider,
-      settings.model,
+      effectiveEngine,
       settings.targetLang,
       settings.customTargetLang,
       settings.styleHint
@@ -549,6 +584,16 @@
       return { ok: true, alreadyRunning: true, total: aiTrackCues.length, done: aiBatchDoneCount };
     }
 
+    const requiresKey = providerRequiresApiKey(settings.provider);
+    const hasKey = Boolean(settings.apiKey && settings.apiKey.trim());
+    if (requiresKey && !hasKey && !settings.fallbackToGoogle) {
+      aiBatchRunning = false;
+      aiBatchLastError = t("请先在插件弹窗中填写 API Key", "Please enter an API Key in the extension popup");
+      updateBatchPill(true, aiBatchLastError, 0, false);
+      pillHideTimer = setTimeout(() => updateBatchPill(false), 4500);
+      return { ok: false, error: aiBatchLastError };
+    }
+
     const jobId = ++aiBatchJobId;
     aiBatchSignature = nextMovieKey;
     aiMovieKey = nextMovieKey;
@@ -559,9 +604,13 @@
     movieGlossary = {};
     lastAiTrackCueKey = "";
 
-    // 1. Query IndexedDB persistent store first (unless user explicitly forced a clean re-translate)
+    // 1. Query IndexedDB persistent store first (or wipe stale entry when user forces a fresh re-translate)
     let persistedTranslations = {};
-    if (!forceRestart) {
+    if (forceRestart) {
+      try {
+        await chrome.runtime.sendMessage({ type: "DELETE_PERSISTED_MOVIE", movieKey: nextMovieKey });
+      } catch (_) {}
+    } else {
       try {
         const persistedResp = await chrome.runtime.sendMessage({
           type: "LOAD_PERSISTED_MOVIE",
@@ -812,6 +861,73 @@
     return true;
   }
 
+  let seekSprintInflight = false;
+
+  async function triggerImmediateSeekSprint() {
+    if (!aiBatchRunning || seekSprintInflight || !settings.enabled || settings.mode !== "ai" || !aiTrackCues.length) {
+      return;
+    }
+    const video = document.querySelector("video");
+    if (!video) return;
+    const active = findActiveAiTrackCues(video.currentTime);
+    if (active && active.every((c) => c.state === "done")) return;
+
+    const jobId = aiBatchJobId;
+    const sprintBatch = pickNextBatchFromPlayhead(8);
+    if (!sprintBatch.length) return;
+
+    seekSprintInflight = true;
+    const firstIdx = sprintBatch[0].index;
+    const priorContext = [];
+    for (let p = Math.max(0, firstIdx - 2); p < firstIdx; p++) {
+      if (aiTrackCues[p]?.srcText) {
+        priorContext.push(aiTrackCues[p].srcText.replace(/\s*\n\s*/g, " / "));
+      }
+    }
+
+    try {
+      const resp = await chrome.runtime.sendMessage({
+        type: "TRANSLATE_BATCH",
+        items: sprintBatch.map((b) => ({ id: b.index, text: b.srcText })),
+        context: priorContext,
+        glossary: movieGlossary,
+        movieKey: aiMovieKey
+      });
+      if (jobId !== aiBatchJobId) return;
+      if (resp && resp.ok && resp.translations) {
+        const total = aiTrackCues.length;
+        for (const b of sprintBatch) {
+          b.translatedText = resp.translations[b.index] || b.srcText;
+          b.state = "done";
+          aiBatchDoneCount++;
+        }
+        lastAiTrackCueKey = "";
+        syncAiTrackSubtitleNow();
+        updateBatchPill(
+          true,
+          t(
+            `AI 整片预译中 ${aiBatchDoneCount} / ${total} (${Math.round((aiBatchDoneCount / total) * 100)}%)`,
+            `Pre-translating ${aiBatchDoneCount} / ${total} (${Math.round((aiBatchDoneCount / total) * 100)}%)`
+          ),
+          aiBatchDoneCount / total,
+          false
+        );
+      } else {
+        sprintBatch.forEach((b) => {
+          if (b.state === "inflight") b.state = "pending";
+        });
+      }
+    } catch (_) {
+      if (jobId === aiBatchJobId) {
+        sprintBatch.forEach((b) => {
+          if (b.state === "inflight") b.state = "pending";
+        });
+      }
+    } finally {
+      seekSprintInflight = false;
+    }
+  }
+
   function startAiTrackSyncLoop() {
     if (aiTrackSyncTimer) return;
     aiTrackSyncTimer = setInterval(syncAiTrackSubtitleNow, 90);
@@ -834,7 +950,7 @@
 
       let parsedCues = [];
       let lang = "";
-      if (/<tt[\s>]/i.test(payload.content.slice(0, 500))) {
+      if (/<tt[\s>]/i.test(payload.content.slice(0, 2048))) {
         const res = parseNetflixTtml(payload.content);
         parsedCues = res.cues;
         lang = res.lang;
@@ -843,7 +959,11 @@
       }
 
       if (!parsedCues.length) return;
-      if (capturedTrackPath === location.pathname && capturedSourceCues.length >= 80 && parsedCues.length < 30) {
+      if (
+        capturedTrackPath === location.pathname &&
+        capturedSourceCues.length >= 80 &&
+        parsedCues.length < Math.max(30, Math.floor(capturedSourceCues.length * 0.2))
+      ) {
         return;
       }
 
@@ -1163,6 +1283,14 @@
     ["click", "mousedown", "mouseup", "dblclick", "pointerdown", "pointerup", "keydown"].forEach((evtName) => {
       dockEl.addEventListener(evtName, (e) => e.stopPropagation());
     });
+    dockEl.addEventListener("mouseenter", () => {
+      dockHovered = true;
+      clearTimeout(dockHideTimer);
+    });
+    dockEl.addEventListener("mouseleave", () => {
+      dockHovered = false;
+      if (!dockOpen) revealDockTemporarily();
+    });
 
     const trigger = document.createElement("button");
     trigger.type = "button";
@@ -1369,7 +1497,7 @@
     dockEl.classList.add("nf-dock-visible");
     clearTimeout(dockHideTimer);
     dockHideTimer = setTimeout(() => {
-      if (!dockOpen) {
+      if (!dockOpen && !dockHovered) {
         dockEl?.classList.remove("nf-dock-visible");
       }
     }, 2400);
@@ -1499,7 +1627,7 @@
     zhLineEl.style.fontSize = `${primarySize}px`;
     zhLineEl.style.color = settings.textColor || "#FFFFFF";
     enLineEl.style.fontSize = `${secondarySize}px`;
-    enLineEl.style.display = settings.displayMode === "bilingual" ? "block" : "none";
+    enLineEl.style.display = settings.displayMode === "bilingual" && enLineEl.textContent ? "block" : "none";
 
     if (!shouldHideNative) overlayEl.classList.remove("nf-ai-visible");
   }
@@ -1523,7 +1651,8 @@
 
     zhLineEl.textContent = primaryText || "";
     zhLineEl.classList.toggle("nf-ai-sub-error", isError);
-    enLineEl.textContent = settings.displayMode === "bilingual" ? secondaryText || "" : "";
+    enLineEl.textContent = secondaryText || "";
+    enLineEl.style.display = settings.displayMode === "bilingual" && secondaryText ? "block" : "none";
     overlayEl.classList.add("nf-ai-visible");
   }
 
@@ -1841,8 +1970,29 @@
     rootObserver.observe(document.documentElement, { childList: true, subtree: true });
 
     ["fullscreenchange", "webkitfullscreenchange"].forEach((evt) => {
-      document.addEventListener(evt, () => setTimeout(() => ensureOverlay(), 80));
+      document.addEventListener(evt, () => {
+        ensureOverlay();
+        setTimeout(() => ensureOverlay(), 80);
+      });
     });
+
+    document.addEventListener(
+      "seeked",
+      (e) => {
+        if (e.target && e.target.tagName === "VIDEO" && isWatchPage()) {
+          if (settings.mode === "local") {
+            lastLocalCueText = "";
+            syncLocalSubtitleNow();
+          } else if (settings.mode === "ai") {
+            lastAiTrackCueKey = "";
+            if (!syncAiTrackSubtitleNow()) {
+              triggerImmediateSeekSprint();
+            }
+          }
+        }
+      },
+      true
+    );
   }
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
