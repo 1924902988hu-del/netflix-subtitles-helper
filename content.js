@@ -1,23 +1,26 @@
-// Netflix Dual-Mode Chinese Subtitles - Content Script
-// Mode 1 (Default): Local .srt / .ass / .vtt subtitle file synced to Netflix <video>.currentTime
-//                   with drag-and-drop onto video & instant G/H timeline offset tuning.
-// Mode 2 (Optional): Real-time AI translation (Gemini / DeepSeek / OpenAI) from native English DOM.
+// Netflix Subtitles Helper v2.0 - Content Script
+// Mode 1: Mount local .srt / .ass / .ssa / .vtt or .zip archive directly onto Netflix video
+//         with drag-and-drop, in-player ZIP subtitle selector, and G/H timeline sync.
+// Mode 2: Real-time context-aware AI translation across 13+ model providers & 14+ target languages.
 
 (() => {
   const DEFAULT_SETTINGS = {
     enabled: true,
     mode: "local", // local | ai
+    uiLang: "auto", // auto | zh | en
+    targetLang: "zh-CN",
+    customTargetLang: "",
     provider: "gemini",
     apiKey: "",
     apiBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
     model: "gemini-2.5-flash",
-    displayMode: "zh_only", // zh_only | bilingual
+    displayMode: "zh_only", // zh_only (target_only) | bilingual
     fontSize: 30,
     bottomOffset: 10,
     textColor: "#FFFFFF",
     styleHint: "natural",
     fallbackToGoogle: true,
-    timeOffset: 0 // seconds, e.g. +1.5 means subtitle shows 1.5s earlier
+    timeOffset: 0
   };
 
   let settings = { ...DEFAULT_SETTINGS };
@@ -28,16 +31,20 @@
   let enLineEl = null;
   let toastEl = null;
   let dropHintEl = null;
+  let zipBackdropEl = null;
   let toastTimer = null;
 
-  // Local subtitle state
+  // Local subtitle & ZIP archive state
   let localCues = []; // [{ start, end, text }]
   let localFileName = "";
+  let zipArchiveName = "";
+  let zipSubtitleEntries = []; // [{ fileName, fullPath, size, tags, content }]
+  let activeZipIndex = -1;
   let localSyncTimer = null;
   let lastLocalCueText = "";
 
   // AI subtitle state
-  let currentEnText = "";
+  let currentSourceText = "";
   let currentRequestId = 0;
   let debounceTimer = null;
   let contextHistory = [];
@@ -45,38 +52,67 @@
   let rootObserver = null;
   let observedTimedTextEl = null;
 
+  function isZhUi() {
+    if (settings.uiLang === "zh") return true;
+    if (settings.uiLang === "en") return false;
+    return (navigator.language || "en").toLowerCase().startsWith("zh");
+  }
+
+  function t(zh, en) {
+    return isZhUi() ? zh : en;
+  }
+
   function isWatchPage() {
     return location.pathname.startsWith("/watch/");
   }
 
-  function isMostlyChinese(str) {
+  // Smart target-script check: prevents translating when native subtitle is already in the target script,
+  // while ensuring Japanese Kanji lines (with Kana) still get translated into Chinese and vice versa.
+  function isAlreadyInTargetLang(str) {
     const cleaned = str.replace(/[\s\d\p{P}\p{S}]/gu, "");
     if (!cleaned) return false;
-    const cjk = cleaned.match(/[\u4e00-\u9fff]/g) || [];
-    return cjk.length / cleaned.length >= 0.4;
+
+    const target = settings.targetLang || "zh-CN";
+    const hasKana = /[\u3040-\u30ff]/.test(cleaned);
+    const hasHangul = /[\uac00-\ud7af]/.test(cleaned);
+
+    if (target === "zh-CN") {
+      if (hasKana || hasHangul) return false;
+      const han = (cleaned.match(/[\u4e00-\u9fff]/g) || []).length;
+      return han / cleaned.length >= 0.55;
+    }
+    if (target === "ja") {
+      return hasKana;
+    }
+    if (target === "ko") {
+      return hasHangul;
+    }
+    if (target === "ru") {
+      const cyr = (cleaned.match(/[\u0400-\u04ff]/g) || []).length;
+      return cyr / cleaned.length >= 0.55;
+    }
+    if (target === "ar") {
+      const arab = (cleaned.match(/[\u0600-\u06ff]/g) || []).length;
+      return arab / cleaned.length >= 0.55;
+    }
+    if (target === "th") {
+      const thai = (cleaned.match(/[\u0e00-\u0e7f]/g) || []).length;
+      return thai / cleaned.length >= 0.55;
+    }
+    return false;
   }
 
   // ---------------- Subtitle File Decoder & Parsers (.srt / .vtt / .ass / .ssa) ----------------
 
   function decodeSubtitleBuffer(buffer) {
-    const bytes = new Uint8Array(buffer);
-    if (bytes.length >= 2) {
-      if (bytes[0] === 0xff && bytes[1] === 0xfe) {
-        return new TextDecoder("utf-16le").decode(bytes);
-      }
-      if (bytes[0] === 0xfe && bytes[1] === 0xff) {
-        return new TextDecoder("utf-16be").decode(bytes);
-      }
+    if (window.NFSubZipUtils?.decodeSubtitleBuffer) {
+      return window.NFSubZipUtils.decodeSubtitleBuffer(buffer);
     }
+    const bytes = new Uint8Array(buffer);
     try {
       return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     } catch (_) {
-      // Fallback for Chinese GBK / GB18030 subtitles from SubHD / Zimuku / ASSRT
-      try {
-        return new TextDecoder("gb18030").decode(bytes);
-      } catch (__) {
-        return new TextDecoder("utf-8").decode(bytes);
-      }
+      return new TextDecoder("gb18030").decode(bytes);
     }
   }
 
@@ -98,8 +134,8 @@
       .replace(/^\uFEFF/, "")
       .replace(/\\N|\\n/g, "\n")
       .replace(/\\h/g, " ")
-      .replace(/\{[^}]*\}/g, "") // Strip ASS/SSA style tags like {\an8} {\pos(...)}
-      .replace(/<[^>]+>/g, "") // Strip HTML/VTT tags like <i> <b> <font>
+      .replace(/\{[^}]*\}/g, "")
+      .replace(/<[^>]+>/g, "")
       .replace(/[ \t]+\n/g, "\n")
       .replace(/\n[ \t]+/g, "\n")
       .replace(/\n{3,}/g, "\n")
@@ -157,10 +193,10 @@
         formatCols = fields.length;
         const s = fields.indexOf("start");
         const e = fields.indexOf("end");
-        const t = fields.indexOf("text");
+        const tx = fields.indexOf("text");
         if (s !== -1) startIdx = s;
         if (e !== -1) endIdx = e;
-        if (t !== -1) textIdx = t;
+        if (tx !== -1) textIdx = tx;
         continue;
       }
 
@@ -181,7 +217,6 @@
         const end = parseTimestampToSec(parts[endIdx]);
         if (Number.isNaN(start) || Number.isNaN(end) || end <= start) continue;
 
-        // Ignore drawing commands (\p1 ... \p0)
         const rawText = parts[textIdx];
         if (/\\p[1-9]/.test(rawText)) continue;
         const text = cleanCueText(rawText);
@@ -201,11 +236,20 @@
     return parseSrtOrVtt(textContent);
   }
 
-  function loadLocalSubtitleText(fileName, textContent) {
+  function loadLocalSubtitleText(fileName, textContent, opts = {}) {
     const cues = parseSubtitleContent(fileName, textContent);
     if (!cues.length) {
-      showToast("❌ 未识别到有效字幕条目，请确认是 .srt / .ass / .vtt 文件");
-      return { ok: false, count: 0, error: "未识别到有效字幕条目" };
+      const errMsg = t(
+        "❌ 未识别到有效字幕条目，请确认是 .srt / .ass / .vtt 文件",
+        "❌ No valid subtitle cues found (.srt / .ass / .vtt)"
+      );
+      showToast(errMsg);
+      return { ok: false, count: 0, error: errMsg };
+    }
+    if (!opts.keepZipArchive) {
+      zipArchiveName = "";
+      zipSubtitleEntries = [];
+      activeZipIndex = -1;
     }
     localCues = cues;
     localFileName = fileName;
@@ -216,32 +260,241 @@
     applyVisualSettings();
     startLocalSyncLoop();
     syncLocalSubtitleNow();
-    showToast(`✅ 已加载字幕：${fileName}（共 ${cues.length} 条）`);
+    showToast(
+      t(
+        `✅ 已加载字幕：${fileName}（共 ${cues.length} 条）`,
+        `✅ Loaded: ${fileName} (${cues.length} cues)`
+      )
+    );
     return { ok: true, count: cues.length, fileName };
   }
 
   function clearLocalSubtitle() {
     localCues = [];
     localFileName = "";
+    zipArchiveName = "";
+    zipSubtitleEntries = [];
+    activeZipIndex = -1;
     lastLocalCueText = "";
+    closeZipModal();
     clearOverlay();
     applyVisualSettings();
-    showToast("已清除本地外挂字幕");
+    showToast(t("已清除本地外挂字幕", "Cleared local subtitle"));
   }
+
+  // ---------------- In-Player ZIP Archive Picker Modal ----------------
+
+  function formatTagLabel(tag) {
+    if (tag === "bilingual") return t("双语", "Bilingual");
+    if (tag === "zh-CN") return t("简中", "CHS");
+    if (tag === "zh-TW") return t("繁中", "CHT");
+    if (tag === "en") return "EN";
+    if (tag === "ja") return "JA";
+    return tag;
+  }
+
+  function closeZipModal() {
+    if (zipBackdropEl) {
+      zipBackdropEl.classList.add("nf-ai-hidden");
+    }
+  }
+
+  function selectZipEntry(index) {
+    const entry = zipSubtitleEntries[index];
+    if (!entry) {
+      return { ok: false, error: t("未找到对应字幕条目", "Subtitle entry not found") };
+    }
+    activeZipIndex = index;
+    closeZipModal();
+    return loadLocalSubtitleText(entry.fileName, entry.content, { keepZipArchive: true });
+  }
+
+  function openZipModal() {
+    if (!zipSubtitleEntries.length) return;
+    ensureOverlay();
+    const container = getMountContainer();
+    if (!container) return;
+
+    if (!zipBackdropEl) {
+      zipBackdropEl = document.createElement("div");
+      zipBackdropEl.id = "nf-ai-zip-backdrop";
+      // Prevent clicks/keys inside modal from toggling Netflix playback
+      ["click", "mousedown", "mouseup", "dblclick", "pointerdown", "pointerup"].forEach((evtName) => {
+        zipBackdropEl.addEventListener(evtName, (e) => {
+          e.stopPropagation();
+          if (evtName === "click" && e.target === zipBackdropEl) {
+            closeZipModal();
+          }
+        });
+      });
+      zipBackdropEl.addEventListener("keydown", (e) => {
+        e.stopPropagation();
+        if (e.key === "Escape") {
+          e.preventDefault();
+          closeZipModal();
+        }
+      });
+    }
+    if (zipBackdropEl.parentElement !== container) {
+      container.appendChild(zipBackdropEl);
+    }
+
+    zipBackdropEl.innerHTML = "";
+    const card = document.createElement("div");
+    card.className = "nf-ai-zip-card";
+
+    const header = document.createElement("div");
+    header.className = "nf-ai-zip-header";
+
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "nf-ai-zip-title-wrap";
+
+    const titleEl = document.createElement("div");
+    titleEl.className = "nf-ai-zip-title";
+    titleEl.textContent = t(
+      `📦 选择要挂载的字幕（共 ${zipSubtitleEntries.length} 个）`,
+      `📦 Choose a Subtitle (${zipSubtitleEntries.length} files)`
+    );
+
+    const subEl = document.createElement("div");
+    subEl.className = "nf-ai-zip-sub";
+    subEl.textContent = zipArchiveName;
+
+    titleWrap.appendChild(titleEl);
+    titleWrap.appendChild(subEl);
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "nf-ai-zip-close";
+    closeBtn.textContent = "×";
+    closeBtn.title = t("关闭 (Esc)", "Close (Esc)");
+    closeBtn.addEventListener("click", () => closeZipModal());
+
+    header.appendChild(titleWrap);
+    header.appendChild(closeBtn);
+    card.appendChild(header);
+
+    const listEl = document.createElement("div");
+    listEl.className = "nf-ai-zip-list";
+
+    function renderItems(filterKw = "") {
+      listEl.innerHTML = "";
+      const kw = filterKw.trim().toLowerCase();
+      zipSubtitleEntries.forEach((entry, idx) => {
+        if (kw && !entry.fileName.toLowerCase().includes(kw) && !entry.fullPath.toLowerCase().includes(kw)) {
+          return;
+        }
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `nf-ai-zip-item${idx === activeZipIndex ? " active" : ""}`;
+
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "nf-ai-zip-name";
+        nameSpan.textContent = entry.fileName;
+
+        const badgesWrap = document.createElement("span");
+        badgesWrap.className = "nf-ai-zip-badges";
+
+        (entry.tags || []).forEach((tag) => {
+          const b = document.createElement("span");
+          const cls = tag === "bilingual" ? "bilingual" : ["zh-CN", "zh-TW", "en", "ja"].includes(tag) ? "lang" : "";
+          b.className = `nf-ai-tag${cls ? ` ${cls}` : ""}`;
+          b.textContent = formatTagLabel(tag);
+          badgesWrap.appendChild(b);
+        });
+
+        const sizeKb = Math.max(1, Math.round((entry.size || entry.content.length) / 1024));
+        const sizeTag = document.createElement("span");
+        sizeTag.className = "nf-ai-tag";
+        sizeTag.textContent = `${sizeKb}KB`;
+        badgesWrap.appendChild(sizeTag);
+
+        btn.appendChild(nameSpan);
+        btn.appendChild(badgesWrap);
+        btn.addEventListener("click", () => selectZipEntry(idx));
+        listEl.appendChild(btn);
+      });
+    }
+
+    if (zipSubtitleEntries.length >= 5) {
+      const searchWrap = document.createElement("div");
+      searchWrap.className = "nf-ai-zip-search-wrap";
+      const searchInput = document.createElement("input");
+      searchInput.type = "text";
+      searchInput.className = "nf-ai-zip-search";
+      searchInput.placeholder = t("筛选集数或语种（如 E02、双语、简中）...", "Filter by episode or language (e.g. E02, CHS)...");
+      searchInput.addEventListener("input", (e) => renderItems(e.target.value));
+      searchWrap.appendChild(searchInput);
+      card.appendChild(searchWrap);
+      setTimeout(() => searchInput.focus(), 30);
+    }
+
+    renderItems("");
+    card.appendChild(listEl);
+    zipBackdropEl.appendChild(card);
+    zipBackdropEl.classList.remove("nf-ai-hidden");
+  }
+
+  async function handleZipArrayBuffer(fileName, arrayBuffer) {
+    if (!window.NFSubZipUtils?.extractSubtitlesFromZip) {
+      const err = t("❌ ZIP 解压模块未就绪，请刷新页面", "❌ ZIP extractor not ready, please refresh");
+      showToast(err);
+      return { ok: false, error: err };
+    }
+    try {
+      const entries = await window.NFSubZipUtils.extractSubtitlesFromZip(arrayBuffer);
+      if (!entries.length) {
+        const err = t(
+          "❌ 压缩包里没有找到 .srt / .ass / .vtt 字幕文件",
+          "❌ No .srt / .ass / .vtt subtitle files found in ZIP"
+        );
+        showToast(err);
+        return { ok: false, error: err };
+      }
+
+      zipArchiveName = fileName;
+      zipSubtitleEntries = entries;
+
+      if (entries.length === 1) {
+        activeZipIndex = 0;
+        const res = loadLocalSubtitleText(entries[0].fileName, entries[0].content, { keepZipArchive: true });
+        return { ...res, zipCount: 1, zipName: fileName };
+      }
+
+      activeZipIndex = -1;
+      openZipModal();
+      return {
+        ok: true,
+        pickerOpened: true,
+        zipCount: entries.length,
+        zipName: fileName,
+        zipEntries: entries.map((e, index) => ({
+          index,
+          fileName: e.fileName,
+          tags: e.tags,
+          size: e.size
+        }))
+      };
+    } catch (err) {
+      const msg = t(`❌ 解压失败：${err.message}`, `❌ Failed to read ZIP: ${err.message}`);
+      showToast(msg);
+      return { ok: false, error: msg };
+    }
+  }
+
+  // ---------------- Local Subtitle Sync ----------------
 
   function findActiveLocalCues(videoTimeSec) {
     if (!localCues.length) return "";
-    // Positive timeOffset advances subtitles (shows them earlier)
-    const t = videoTimeSec + (Number(settings.timeOffset) || 0);
-    if (t < 0) return "";
+    const tSec = videoTimeSec + (Number(settings.timeOffset) || 0);
+    if (tSec < 0) return "";
 
-    // Binary search for first cue with start <= t, then scan nearby overlapping cues
     let lo = 0;
     let hi = localCues.length - 1;
     let idx = -1;
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
-      if (localCues[mid].start <= t) {
+      if (localCues[mid].start <= tSec) {
         idx = mid;
         lo = mid + 1;
       } else {
@@ -254,7 +507,7 @@
     const scanStart = Math.max(0, idx - 6);
     for (let i = scanStart; i <= idx; i++) {
       const c = localCues[i];
-      if (c.start <= t && t <= c.end) {
+      if (c.start <= tSec && tSec <= c.end) {
         if (!active.includes(c.text)) active.push(c.text);
       }
     }
@@ -268,20 +521,21 @@
     const video = document.querySelector("video");
     if (!video) return;
 
-    const zhText = findActiveLocalCues(video.currentTime);
-    const nativeEn =
+    const primaryText = findActiveLocalCues(video.currentTime);
+    const nativeSub =
       settings.displayMode === "bilingual" && observedTimedTextEl
         ? extractNativeSubtitleText(observedTimedTextEl)
         : "";
 
-    const combinedKey = `${zhText}||${nativeEn}`;
+    const combinedKey = `${primaryText}||${nativeSub}`;
     if (combinedKey === lastLocalCueText) return;
     lastLocalCueText = combinedKey;
 
-    if (!zhText && !nativeEn) {
+    if (!primaryText && !nativeSub) {
       clearOverlay();
     } else {
-      renderSubtitle(zhText, isMostlyChinese(nativeEn) ? "" : nativeEn, false);
+      const secondary = nativeSub && nativeSub !== primaryText ? nativeSub : "";
+      renderSubtitle(primaryText, secondary, false);
     }
   }
 
@@ -307,6 +561,15 @@
       document.querySelector('[data-uia="player"]') ||
       document.body
     );
+  }
+
+  function updateDropHintText() {
+    if (dropHintEl) {
+      dropHintEl.textContent = t(
+        "📦 松开鼠标，立即加载字幕（.srt / .ass / .vtt 或 .zip 压缩包免解压）",
+        "📦 Drop to load subtitle (.srt / .ass / .vtt or .zip archive)"
+      );
+    }
   }
 
   function ensureOverlay() {
@@ -342,10 +605,14 @@
     if (!dropHintEl) {
       dropHintEl = document.createElement("div");
       dropHintEl.id = "nf-ai-drop-hint";
-      dropHintEl.textContent = "松开鼠标，立即加载中文字幕（.srt / .ass / .vtt）";
     }
+    updateDropHintText();
     if (dropHintEl.parentElement !== container) {
       container.appendChild(dropHintEl);
+    }
+
+    if (zipBackdropEl && zipBackdropEl.parentElement !== container) {
+      container.appendChild(zipBackdropEl);
     }
 
     applyVisualSettings();
@@ -360,7 +627,7 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       toastEl?.classList.remove("nf-ai-toast-show");
-    }, 2000);
+    }, 2200);
   }
 
   function applyVisualSettings() {
@@ -369,15 +636,16 @@
     const shouldHideNative = Boolean(activeLocal || activeAi);
 
     document.documentElement.classList.toggle("nf-ai-active", shouldHideNative);
+    updateDropHintText();
 
     if (!overlayEl || !zhLineEl || !enLineEl) return;
     overlayEl.style.bottom = `${Number(settings.bottomOffset) || 10}%`;
 
-    const zhSize = Number(settings.fontSize) || 30;
-    const enSize = Math.max(14, Math.round(zhSize * 0.6));
-    zhLineEl.style.fontSize = `${zhSize}px`;
+    const primarySize = Number(settings.fontSize) || 30;
+    const secondarySize = Math.max(14, Math.round(primarySize * 0.6));
+    zhLineEl.style.fontSize = `${primarySize}px`;
     zhLineEl.style.color = settings.textColor || "#FFFFFF";
-    enLineEl.style.fontSize = `${enSize}px`;
+    enLineEl.style.fontSize = `${secondarySize}px`;
     enLineEl.style.display = settings.displayMode === "bilingual" ? "block" : "none";
 
     if (!shouldHideNative) {
@@ -386,29 +654,29 @@
   }
 
   function clearOverlay() {
-    currentEnText = "";
+    currentSourceText = "";
     currentRequestId++;
     if (zhLineEl) zhLineEl.textContent = "";
     if (enLineEl) enLineEl.textContent = "";
     if (overlayEl) overlayEl.classList.remove("nf-ai-visible");
   }
 
-  function renderSubtitle(zhText, enText, isError = false) {
+  function renderSubtitle(primaryText, secondaryText, isError = false) {
     ensureOverlay();
     if (!overlayEl || !zhLineEl || !enLineEl) return;
 
-    if (!zhText && !enText) {
+    if (!primaryText && !secondaryText) {
       overlayEl.classList.remove("nf-ai-visible");
       return;
     }
 
-    zhLineEl.textContent = zhText || "";
+    zhLineEl.textContent = primaryText || "";
     zhLineEl.classList.toggle("nf-ai-sub-error", isError);
-    enLineEl.textContent = settings.displayMode === "bilingual" ? enText || "" : "";
+    enLineEl.textContent = settings.displayMode === "bilingual" ? secondaryText || "" : "";
     overlayEl.classList.add("nf-ai-visible");
   }
 
-  // ---------------- Native Subtitle Extraction (used by AI mode & Local Bilingual mode) ----------------
+  // ---------------- Native Subtitle Extraction & AI Translation ----------------
 
   function extractNativeSubtitleText(timedTextEl) {
     if (!timedTextEl) return "";
@@ -444,10 +712,10 @@
       clearOverlay();
       return;
     }
-    if (rawText === currentEnText) return;
-    currentEnText = rawText;
+    if (rawText === currentSourceText) return;
+    currentSourceText = rawText;
 
-    if (isMostlyChinese(rawText)) {
+    if (isAlreadyInTargetLang(rawText)) {
       renderSubtitle(rawText, "");
       return;
     }
@@ -470,11 +738,13 @@
         pushContext(rawText);
         renderSubtitle(resp.translation, rawText, false);
       } else {
-        renderSubtitle(resp?.error ? `翻译失败：${resp.error}` : "翻译失败，请检查设置", rawText, true);
+        const prefix = t("翻译失败：", "Translation error: ");
+        const fallback = t("翻译失败，请检查设置", "Translation failed—check extension settings");
+        renderSubtitle(resp?.error ? `${prefix}${resp.error}` : fallback, rawText, true);
       }
     } catch (_) {
       if (reqId !== currentRequestId) return;
-      renderSubtitle("插件后台重连中，请刷新页面", rawText, true);
+      renderSubtitle(t("扩展后台重连中，请刷新页面", "Extension background reconnecting—please refresh"), rawText, true);
     }
   }
 
@@ -509,7 +779,7 @@
     scheduleSubtitleRead();
   }
 
-  // ---------------- Drag-and-Drop Subtitle File Directly onto Netflix ----------------
+  // ---------------- Drag-and-Drop (.srt / .ass / .vtt / .zip) Directly onto Netflix ----------------
 
   function initDragAndDrop() {
     let dragDepth = 0;
@@ -546,13 +816,20 @@
       dropHintEl?.classList.remove("nf-ai-drop-show");
 
       const file = files[0];
-      if (!/\.(srt|vtt|ass|ssa)$/i.test(file.name)) return;
+      const isZip = /\.zip$/i.test(file.name);
+      const isSub = /\.(srt|vtt|ass|ssa)$/i.test(file.name);
+      if (!isZip && !isSub) return;
+
       e.preventDefault();
       e.stopPropagation();
 
       const buf = await file.arrayBuffer();
-      const text = decodeSubtitleBuffer(buf);
-      loadLocalSubtitleText(file.name, text);
+      if (isZip) {
+        await handleZipArrayBuffer(file.name, buf);
+      } else {
+        const text = decodeSubtitleBuffer(buf);
+        loadLocalSubtitleText(file.name, text);
+      }
     });
   }
 
@@ -565,13 +842,25 @@
     lastLocalCueText = "";
     syncLocalSubtitleNow();
     const sign = next > 0 ? "+" : "";
-    const hint = next > 0 ? "提前" : next < 0 ? "延后" : "同步";
-    showToast(`字幕时间轴：${sign}${next.toFixed(1)} 秒（${hint}）`);
+    const hint = next > 0 ? t("提前", "earlier") : next < 0 ? t("延后", "later") : t("同步", "synced");
+    showToast(
+      t(
+        `字幕时间轴：${sign}${next.toFixed(1)} 秒（${hint}）`,
+        `Subtitle offset: ${sign}${next.toFixed(1)}s (${hint})`
+      )
+    );
   }
 
   function initKeyboardShortcuts() {
     document.addEventListener("keydown", async (e) => {
       if (!isWatchPage()) return;
+      if (e.key === "Escape" && zipBackdropEl && !zipBackdropEl.classList.contains("nf-ai-hidden")) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeZipModal();
+        return;
+      }
+
       const tag = (e.target?.tagName || "").toLowerCase();
       if (tag === "input" || tag === "textarea" || e.target?.isContentEditable) return;
 
@@ -584,13 +873,13 @@
         applyVisualSettings();
         if (nextEnabled) {
           lastLocalCueText = "";
-          currentEnText = "";
+          currentSourceText = "";
           if (settings.mode === "local") syncLocalSubtitleNow();
           else scheduleSubtitleRead();
-          showToast("中文字幕：已开启");
+          showToast(t("字幕助手：已开启", "Subtitles: ON"));
         } else {
           clearOverlay();
-          showToast("中文字幕：已暂停（显示原字幕）");
+          showToast(t("字幕助手：已暂停（显示原字幕）", "Subtitles: Paused (showing native)"));
         }
         return;
       }
@@ -600,10 +889,10 @@
         const step = e.shiftKey ? 0.1 : 0.5;
         if (e.code === "KeyG") {
           e.preventDefault();
-          adjustOffset(step); // G = show earlier (+offset)
+          adjustOffset(step);
         } else if (e.code === "KeyH") {
           e.preventDefault();
-          adjustOffset(-step); // H = show later (-offset)
+          adjustOffset(-step);
         }
       }
     });
@@ -639,7 +928,11 @@
         if (!isWatchPage()) {
           localCues = [];
           localFileName = "";
+          zipArchiveName = "";
+          zipSubtitleEntries = [];
+          activeZipIndex = -1;
           lastLocalCueText = "";
+          closeZipModal();
         }
       }
       if (isWatchPage()) {
@@ -674,6 +967,33 @@
       return false;
     }
 
+    if (msg.type === "LOAD_ZIP_ENTRIES") {
+      zipArchiveName = msg.zipName || "archive.zip";
+      zipSubtitleEntries = Array.isArray(msg.entries) ? msg.entries : [];
+      if (zipSubtitleEntries.length === 1) {
+        sendResponse(selectZipEntry(0));
+      } else if (zipSubtitleEntries.length > 1) {
+        activeZipIndex = typeof msg.initialIndex === "number" ? msg.initialIndex : 0;
+        const res = selectZipEntry(activeZipIndex);
+        if (msg.openModal) openZipModal();
+        sendResponse({ ...res, zipCount: zipSubtitleEntries.length, activeZipIndex });
+      } else {
+        sendResponse({ ok: false, error: t("压缩包内无有效字幕", "No valid subtitles in ZIP") });
+      }
+      return false;
+    }
+
+    if (msg.type === "SELECT_ZIP_ENTRY") {
+      sendResponse(selectZipEntry(Number(msg.index)));
+      return false;
+    }
+
+    if (msg.type === "OPEN_ZIP_MODAL") {
+      openZipModal();
+      sendResponse({ ok: true });
+      return false;
+    }
+
     if (msg.type === "CLEAR_LOCAL_SUBTITLE") {
       clearLocalSubtitle();
       sendResponse({ ok: true });
@@ -686,7 +1006,15 @@
         loaded: localCues.length > 0,
         fileName: localFileName,
         count: localCues.length,
-        timeOffset: Number(settings.timeOffset) || 0
+        timeOffset: Number(settings.timeOffset) || 0,
+        zipName: zipArchiveName,
+        activeZipIndex,
+        zipEntries: zipSubtitleEntries.map((e, index) => ({
+          index,
+          fileName: e.fileName,
+          tags: e.tags,
+          size: e.size
+        }))
       });
       return false;
     }
@@ -704,7 +1032,19 @@
     let shouldRefreshAi = false;
     for (const [k, change] of Object.entries(changes)) {
       settings[k] = change.newValue;
-      if (["enabled", "mode", "provider", "model", "apiKey", "apiBaseUrl", "styleHint"].includes(k)) {
+      if (
+        [
+          "enabled",
+          "mode",
+          "provider",
+          "model",
+          "apiKey",
+          "apiBaseUrl",
+          "styleHint",
+          "targetLang",
+          "customTargetLang"
+        ].includes(k)
+      ) {
         shouldRefreshAi = true;
       }
     }
@@ -724,7 +1064,7 @@
     } else {
       stopLocalSyncLoop();
       if (shouldRefreshAi) {
-        currentEnText = "";
+        currentSourceText = "";
         scheduleSubtitleRead();
       }
     }

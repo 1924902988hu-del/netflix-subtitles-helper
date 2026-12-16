@@ -10,7 +10,7 @@ html.nf-ai-active .player-timedtext {
   left: 50%;
   bottom: 10%;
   transform: translateX(-50%);
-  z-index: 2147483646;
+  z-index: 2147483645;
   max-width: 82vw;
   width: max-content;
   text-align: center;
@@ -30,11 +30,11 @@ html.nf-ai-active .player-timedtext {
 }
 
 .nf-ai-sub-zh {
-  font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   font-size: 30px;
   font-weight: 600;
   line-height: 1.38;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.015em;
   color: #ffffff;
   white-space: pre-line;
   text-shadow:
@@ -47,7 +47,7 @@ html.nf-ai-active .player-timedtext {
 .nf-ai-sub-zh.nf-ai-sub-error {
   font-size: 16px !important;
   color: #fca5a5 !important;
-  background: rgba(15, 15, 18, 0.78);
+  background: rgba(15, 15, 18, 0.82);
   padding: 4px 12px;
   border-radius: 6px;
 }
@@ -70,13 +70,13 @@ html.nf-ai-active .player-timedtext {
   top: 24px;
   right: 28px;
   z-index: 2147483647;
-  background: rgba(20, 20, 24, 0.9);
+  background: rgba(20, 20, 24, 0.92);
   color: #f4f4f5;
   border: 1px solid rgba(255, 255, 255, 0.16);
   backdrop-filter: blur(10px);
   padding: 9px 15px;
   border-radius: 8px;
-  font-family: "PingFang SC", -apple-system, sans-serif;
+  font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: 13px;
   font-weight: 500;
   pointer-events: none;
@@ -94,15 +94,15 @@ html.nf-ai-active .player-timedtext {
 #nf-ai-drop-hint {
   position: fixed;
   inset: 24px;
-  z-index: 2147483647;
+  z-index: 2147483646;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(18, 18, 22, 0.78);
+  background: rgba(18, 18, 22, 0.82);
   border: 2px dashed #e50914;
   border-radius: 16px;
   color: #ffffff;
-  font-family: "PingFang SC", -apple-system, sans-serif;
+  font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: 20px;
   font-weight: 600;
   pointer-events: none;
@@ -112,4 +112,168 @@ html.nf-ai-active .player-timedtext {
 
 #nf-ai-drop-hint.nf-ai-drop-show {
   opacity: 1;
+}
+
+/* In-player ZIP subtitle file selector modal (fullscreen-compatible) */
+#nf-ai-zip-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483647;
+  background: rgba(0, 0, 0, 0.65);
+  backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+  font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+#nf-ai-zip-backdrop.nf-ai-hidden {
+  display: none !important;
+}
+
+.nf-ai-zip-card {
+  width: min(520px, 90vw);
+  max-height: 76vh;
+  background: #18181d;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 14px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72);
+  color: #f4f4f5;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.nf-ai-zip-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  gap: 10px;
+}
+
+.nf-ai-zip-title-wrap {
+  min-width: 0;
+}
+
+.nf-ai-zip-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.nf-ai-zip-sub {
+  font-size: 12px;
+  color: #a1a1aa;
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nf-ai-zip-close {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #26262f;
+  color: #e4e4e7;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.nf-ai-zip-close:hover {
+  background: #e50914;
+  border-color: #e50914;
+  color: #ffffff;
+}
+
+.nf-ai-zip-search-wrap {
+  padding: 10px 16px 4px;
+}
+
+.nf-ai-zip-search {
+  width: 100%;
+  background: #111115;
+  color: #f4f4f5;
+  border: 1px solid #32323e;
+  border-radius: 8px;
+  padding: 7px 11px;
+  font-size: 12.5px;
+  outline: none;
+}
+
+.nf-ai-zip-search:focus {
+  border-color: #e50914;
+}
+
+.nf-ai-zip-list {
+  padding: 10px 12px 14px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.nf-ai-zip-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  background: #22222a;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 9px;
+  padding: 10px 12px;
+  color: #f4f4f5;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.nf-ai-zip-item:hover {
+  background: #2c2c37;
+  border-color: rgba(229, 9, 20, 0.65);
+}
+
+.nf-ai-zip-item.active {
+  border-color: #e50914;
+  background: rgba(229, 9, 20, 0.16);
+}
+
+.nf-ai-zip-name {
+  font-size: 13px;
+  font-weight: 500;
+  word-break: break-all;
+  line-height: 1.35;
+}
+
+.nf-ai-zip-badges {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.nf-ai-tag {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: #32323e;
+  color: #d4d4d8;
+}
+
+.nf-ai-tag.bilingual {
+  background: rgba(250, 204, 21, 0.18);
+  color: #fde047;
+}
+
+.nf-ai-tag.lang {
+  background: rgba(59, 130, 246, 0.2);
+  color: #93c5fd;
 }

@@ -1,15 +1,21 @@
-// Netflix AI Subtitle Translator - Background Service Worker
-// Handles AI translation requests (no CORS issues), context-aware prompting, and in-memory LRU cache.
+// Netflix Subtitles Helper v2.0 - Background Service Worker
+// Multi-provider AI translation (Gemini, Claude, OpenRouter, DeepSeek, OpenAI, Groq, xAI,
+// SiliconFlow, Qwen, Ollama, LM Studio, Custom), live model list fetching, and 14+ target languages.
 
 const DEFAULT_SETTINGS = {
   enabled: true,
-  provider: "gemini", // gemini | deepseek | openai | custom | google_free
+  mode: "local",
+  uiLang: "auto", // auto | zh | en
+  targetLang: "zh-CN",
+  customTargetLang: "",
+  provider: "gemini",
   apiKey: "",
-  apiBaseUrl: "https://api.openai.com/v1",
-  model: "gemini-2.5-flash",
-  displayMode: "bilingual", // bilingual | zh_only
-  fontSize: 28,
-  bottomOffset: 10, // percentage from bottom (5 - 25)
+  apiBaseUrl: "",
+  model: "",
+  providerConfigs: {},
+  displayMode: "zh_only", // zh_only (target_only) | bilingual
+  fontSize: 30,
+  bottomOffset: 10,
   textColor: "#FFFFFF",
   styleHint: "natural", // natural | concise
   fallbackToGoogle: true
@@ -17,36 +23,176 @@ const DEFAULT_SETTINGS = {
 
 const PROVIDER_PRESETS = {
   gemini: {
-    label: "Google Gemini（极速推荐）",
+    label: "Google Gemini",
     defaultModel: "gemini-2.5-flash",
-    defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta"
+    defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    requiresKey: true
+  },
+  anthropic: {
+    label: "Anthropic Claude",
+    defaultModel: "claude-haiku-4-5",
+    defaultBaseUrl: "https://api.anthropic.com/v1",
+    requiresKey: true
+  },
+  openrouter: {
+    label: "OpenRouter",
+    defaultModel: "google/gemini-2.5-flash",
+    defaultBaseUrl: "https://openrouter.ai/api/v1",
+    requiresKey: true
   },
   deepseek: {
-    label: "DeepSeek（中文台词极地道）",
+    label: "DeepSeek",
     defaultModel: "deepseek-chat",
-    defaultBaseUrl: "https://api.deepseek.com/v1"
+    defaultBaseUrl: "https://api.deepseek.com/v1",
+    requiresKey: true
   },
   openai: {
-    label: "OpenAI（GPT-4o-mini）",
+    label: "OpenAI",
     defaultModel: "gpt-4o-mini",
-    defaultBaseUrl: "https://api.openai.com/v1"
+    defaultBaseUrl: "https://api.openai.com/v1",
+    requiresKey: true
+  },
+  groq: {
+    label: "Groq",
+    defaultModel: "llama-3.3-70b-versatile",
+    defaultBaseUrl: "https://api.groq.com/openai/v1",
+    requiresKey: true
+  },
+  xai: {
+    label: "xAI Grok",
+    defaultModel: "grok-3-mini",
+    defaultBaseUrl: "https://api.x.ai/v1",
+    requiresKey: true
+  },
+  siliconflow: {
+    label: "SiliconFlow (硅基流动)",
+    defaultModel: "Qwen/Qwen2.5-7B-Instruct",
+    defaultBaseUrl: "https://api.siliconflow.cn/v1",
+    requiresKey: true
+  },
+  qwen: {
+    label: "Alibaba Qwen (通义千问)",
+    defaultModel: "qwen-plus",
+    defaultBaseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    requiresKey: true
+  },
+  ollama: {
+    label: "Ollama (Local)",
+    defaultModel: "qwen2.5:7b",
+    defaultBaseUrl: "http://127.0.0.1:11434/v1",
+    requiresKey: false
+  },
+  lmstudio: {
+    label: "LM Studio (Local)",
+    defaultModel: "local-model",
+    defaultBaseUrl: "http://127.0.0.1:1234/v1",
+    requiresKey: false
   },
   custom: {
-    label: "自定义 OpenAI 兼容接口",
+    label: "Custom OpenAI-Compatible",
     defaultModel: "gpt-4o-mini",
-    defaultBaseUrl: "https://openrouter.ai/api/v1"
+    defaultBaseUrl: "https://api.openai.com/v1",
+    requiresKey: false
   },
   google_free: {
-    label: "免费免 Key 机翻（备用）",
+    label: "Google Translate (Free)",
     defaultModel: "google-gtx",
-    defaultBaseUrl: "https://translate.googleapis.com"
+    defaultBaseUrl: "https://translate.googleapis.com",
+    requiresKey: false
   }
 };
 
-// Simple in-memory LRU cache (keeps last 800 subtitle translations per session)
-const MAX_CACHE_SIZE = 800;
+const TARGET_LANGUAGES = {
+  "zh-CN": {
+    name: "Simplified Chinese (简体中文)",
+    googleCode: "zh-CN",
+    notes: "Use natural, conversational Mainland Chinese cinema phrasing and idioms."
+  },
+  "zh-TW": {
+    name: "Traditional Chinese (繁體中文)",
+    googleCode: "zh-TW",
+    notes: "Use authentic Traditional Chinese characters and idiomatic Taiwan/Hong Kong cinema phrasing."
+  },
+  en: {
+    name: "English",
+    googleCode: "en",
+    notes: "Use natural, idiomatic conversational English suitable for cinema subtitles."
+  },
+  ja: {
+    name: "Japanese (日本語)",
+    googleCode: "ja",
+    notes: "Use natural Japanese cinema subtitle style—concise, matching speaker relationships and tone rather than stiff textbook phrasing."
+  },
+  ko: {
+    name: "Korean (한국어)",
+    googleCode: "ko",
+    notes: "Use natural Korean movie subtitle phrasing matching speaker politeness levels and emotion."
+  },
+  es: {
+    name: "Spanish (Español)",
+    googleCode: "es",
+    notes: "Use natural, idiomatic Spanish cinema subtitle phrasing."
+  },
+  fr: {
+    name: "French (Français)",
+    googleCode: "fr",
+    notes: "Use natural, idiomatic French cinema subtitle phrasing."
+  },
+  de: {
+    name: "German (Deutsch)",
+    googleCode: "de",
+    notes: "Use natural, idiomatic German cinema subtitle phrasing."
+  },
+  pt: {
+    name: "Portuguese (Português)",
+    googleCode: "pt",
+    notes: "Use natural, idiomatic Portuguese cinema subtitle phrasing."
+  },
+  ru: {
+    name: "Russian (Русский)",
+    googleCode: "ru",
+    notes: "Use natural, idiomatic Russian cinema subtitle phrasing."
+  },
+  vi: {
+    name: "Vietnamese (Tiếng Việt)",
+    googleCode: "vi",
+    notes: "Use natural Vietnamese cinema phrasing with appropriate speaker pronouns."
+  },
+  th: {
+    name: "Thai (ไทย)",
+    googleCode: "th",
+    notes: "Use natural, idiomatic Thai cinema subtitle phrasing."
+  },
+  ar: {
+    name: "Arabic (العربية)",
+    googleCode: "ar",
+    notes: "Use clear, natural Modern Standard Arabic suitable for professional movie subtitles."
+  },
+  id: {
+    name: "Indonesian (Bahasa Indonesia)",
+    googleCode: "id",
+    notes: "Use natural, idiomatic Indonesian movie subtitle phrasing."
+  }
+};
+
+const NON_CHAT_MODEL_RE =
+  /(whisper|tts|dall-e|embedding|text-embedding|moderation|rerank|babbage|davinci-002|stable-diffusion|flux|imagen|veo|audio-preview|realtime-preview|transcribe)/i;
+
+const MAX_CACHE_SIZE = 1000;
 const translationCache = new Map();
 const inflightRequests = new Map();
+
+function isZhUi(settings) {
+  const pref = settings?.uiLang || "auto";
+  if (pref === "zh") return true;
+  if (pref === "en") return false;
+  const nav = (typeof navigator !== "undefined" && navigator.language) || "en";
+  return nav.toLowerCase().startsWith("zh");
+}
+
+function msg(settings, zh, en) {
+  return isZhUi(settings) ? zh : en;
+}
 
 function cacheGet(key) {
   if (!translationCache.has(key)) return null;
@@ -69,67 +215,101 @@ async function getSettings() {
   return { ...DEFAULT_SETTINGS, ...stored };
 }
 
-function buildSystemPrompt(styleHint) {
+function resolveTargetLanguageInfo(settings) {
+  const code = settings.targetLang || "zh-CN";
+  if (code === "custom") {
+    const customName = (settings.customTargetLang || "").trim() || "English";
+    return {
+      code: `custom:${customName}`,
+      name: customName,
+      googleCode: /^[a-z]{2}(-[A-Z]{2})?$/.test(customName) ? customName : "en",
+      notes: `Translate naturally into ${customName} using authentic cinema dialogue phrasing.`
+    };
+  }
+  const info = TARGET_LANGUAGES[code] || TARGET_LANGUAGES["zh-CN"];
+  return { code, ...info };
+}
+
+function buildSystemPrompt(settings) {
+  const target = resolveTargetLanguageInfo(settings);
   const styleRule =
-    styleHint === "concise"
-      ? "译文尽量简短精炼，控制在单行易读长度，适合快节奏动作片。"
-      : "译文自然口语化、符合中文影视剧台词习惯，保留人物语气、幽默感和潜台词，避免翻译腔。";
+    settings.styleHint === "concise"
+      ? "Keep translations tight, punchy, and concise so fast-paced dialogue can be read at a glance."
+      : "Translate idiomatically like a top film localization director—preserve speaker tone, humor, slang, emotion, and subtext while avoiding stiff literal translation.";
 
   return [
-    "你是一位顶级 Netflix 影视字幕翻译专家，将英文字幕实时意译为简体中文。",
+    `You are an elite Netflix cinema subtitle translator. Translate the current subtitle line into ${target.name}.`,
+    target.notes,
     styleRule,
-    "严格规则：",
-    "1. 只输出当前这句台词的简体中文译文，绝不输出任何解释、注释、引号或原文。",
-    "2. 如果原文有多行（用换行符分隔，通常是两位角色对话），保持对应换行或用破折号区分。",
-    "3. 结合提供的前文语境准确把握人称、代词指代和情绪。",
-    "4. 专有名词或拟声词按影视字幕惯例自然处理，如遇纯音乐符号(♪)可保留。"
+    "Strict rules:",
+    `1. Output ONLY the translated subtitle line in ${target.name}. Never output explanations, notes, surrounding quotation marks, or the original source line.`,
+    "2. If the current subtitle contains multiple lines (usually two speakers separated by a newline), preserve the line break or speaker dash structure.",
+    "3. Use the provided previous lines of dialogue ONLY for context (pronouns, character tone, plot continuity)—translate ONLY the current subtitle.",
+    "4. Keep pure music symbols (♪) intact if present."
   ].join("\n");
 }
 
 function buildUserPrompt(text, context) {
   const recent = Array.isArray(context) && context.length > 0 ? context.slice(-4) : [];
   if (recent.length === 0) {
-    return `请翻译当前字幕：\n${text}`;
+    return `[Current subtitle — translate ONLY this line]:\n${text}`;
   }
-  const ctxLines = recent.map((line, idx) => `[前文${idx + 1}] ${line}`).join("\n");
-  return `${ctxLines}\n\n[当前字幕，请只翻译这一条]：\n${text}`;
+  const ctxLines = recent.map((line, idx) => `[Context ${idx + 1}] ${line}`).join("\n");
+  return `${ctxLines}\n\n[Current subtitle — translate ONLY this line]:\n${text}`;
 }
 
 function cleanTranslation(raw) {
   if (!raw) return "";
   let text = String(raw).trim();
-  // Remove accidental surrounding quotes or markdown code blocks
+  // Strip <think>...</think> blocks emitted by reasoning models (DeepSeek-R1, QwQ, local Ollama reasoning models)
+  text = text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+  // Remove accidental markdown code fences
   text = text.replace(/^```[\s\S]*?\n|```$/g, "").trim();
   if (
     (text.startsWith("“") && text.endsWith("”")) ||
     (text.startsWith('"') && text.endsWith('"')) ||
-    (text.startsWith("「") && text.endsWith("」"))
+    (text.startsWith("「") && text.endsWith("」")) ||
+    (text.startsWith("『") && text.endsWith("』"))
   ) {
     text = text.slice(1, -1).trim();
   }
-  text = text.replace(/^(\[译文\]|译文[:：]|翻译[:：])\s*/i, "").trim();
+  text = text.replace(/^(\[Translation\]|Translation[:：]|\[译文\]|译文[:：]|翻译[:：])\s*/i, "").trim();
   return text;
 }
 
-async function fetchWithTimeout(url, options, timeoutMs = 8000) {
+async function fetchWithTimeout(url, options, timeoutMs = 10000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { ...options, signal: controller.signal });
-    return res;
+    return await fetch(url, { ...options, signal: controller.signal });
   } finally {
     clearTimeout(timer);
   }
 }
 
+// ---------------- Provider Translation Implementations ----------------
+
+const OTHER_DEFAULT_URLS = new Set(Object.values(PROVIDER_PRESETS).map((p) => p.defaultBaseUrl));
+
+function resolveRawBaseUrl(settings) {
+  const provider = settings.provider || "gemini";
+  const preset = PROVIDER_PRESETS[provider] || PROVIDER_PRESETS.custom;
+  const raw = (settings.apiBaseUrl || "").trim();
+  if (!raw) return preset.defaultBaseUrl;
+  if (raw !== preset.defaultBaseUrl && OTHER_DEFAULT_URLS.has(raw) && provider !== "custom") {
+    return preset.defaultBaseUrl;
+  }
+  return raw;
+}
+
 async function translateViaGemini(text, context, settings) {
-  const model = (settings.model || "gemini-2.5-flash").trim();
-  const baseUrl = (settings.apiBaseUrl || "https://generativelanguage.googleapis.com/v1beta").replace(/\/+$/, "");
+  const model = (settings.model || "gemini-2.5-flash").trim().replace(/^models\//, "");
+  const baseUrl = resolveRawBaseUrl(settings).replace(/\/+$/, "");
   const url = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(settings.apiKey.trim())}`;
 
   const body = {
     system_instruction: {
-      parts: [{ text: buildSystemPrompt(settings.styleHint) }]
+      parts: [{ text: buildSystemPrompt(settings) }]
     },
     contents: [
       {
@@ -139,7 +319,7 @@ async function translateViaGemini(text, context, settings) {
     ],
     generationConfig: {
       temperature: 0.3,
-      maxOutputTokens: 160,
+      maxOutputTokens: 200,
       thinkingConfig: { thinkingBudget: 0 }
     }
   };
@@ -151,10 +331,10 @@ async function translateViaGemini(text, context, settings) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body)
     },
-    9000
+    10000
   );
 
-  // Older Gemini models may reject thinkingConfig; retry once cleanly without it
+  // Older or non-thinking Gemini models may reject thinkingConfig; retry once without it
   if (res.status === 400) {
     const errText = await res.text();
     if (errText.includes("thinkingConfig") || errText.includes("thinkingBudget")) {
@@ -166,7 +346,7 @@ async function translateViaGemini(text, context, settings) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body)
         },
-        9000
+        10000
       );
     } else {
       throw new Error(`Gemini HTTP 400: ${errText.slice(0, 180)}`);
@@ -179,27 +359,39 @@ async function translateViaGemini(text, context, settings) {
   }
 
   const data = await res.json();
-  const translated = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+  const translated =
+    data?.candidates?.[0]?.content?.parts
+      ?.filter((p) => !p.thought)
+      ?.map((p) => p.text || "")
+      .join("") || "";
   if (!translated) {
-    throw new Error("Gemini 返回内容为空");
+    throw new Error(msg(settings, "Gemini 返回内容为空", "Gemini returned empty response"));
   }
   return cleanTranslation(translated);
 }
 
-async function translateViaOpenAICompatible(text, context, settings) {
-  const preset = PROVIDER_PRESETS[settings.provider] || PROVIDER_PRESETS.openai;
-  const baseUrl = (settings.apiBaseUrl || preset.defaultBaseUrl).replace(/\/+$/, "");
-  const model = (settings.model || preset.defaultModel).trim();
-  const endpoint = baseUrl.endsWith("/chat/completions") ? baseUrl : `${baseUrl}/chat/completions`;
+function normalizeAnthropicV1Base(rawBase) {
+  let base = (rawBase || PROVIDER_PRESETS.anthropic.defaultBaseUrl).trim().replace(/\/+$/, "");
+  if (base.endsWith("/messages")) {
+    base = base.slice(0, -"/messages".length);
+  }
+  if (!base.endsWith("/v1")) {
+    base = `${base}/v1`;
+  }
+  return base;
+}
+
+async function translateViaAnthropic(text, context, settings) {
+  const model = (settings.model || PROVIDER_PRESETS.anthropic.defaultModel).trim();
+  const v1Base = normalizeAnthropicV1Base(resolveRawBaseUrl(settings));
+  const endpoint = `${v1Base}/messages`;
 
   const body = {
     model,
+    max_tokens: 200,
     temperature: 0.3,
-    max_tokens: 160,
-    messages: [
-      { role: "system", content: buildSystemPrompt(settings.styleHint) },
-      { role: "user", content: buildUserPrompt(text, context) }
-    ]
+    system: buildSystemPrompt(settings),
+    messages: [{ role: "user", content: buildUserPrompt(text, context) }]
   };
 
   const res = await fetchWithTimeout(
@@ -208,12 +400,107 @@ async function translateViaOpenAICompatible(text, context, settings) {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${settings.apiKey.trim()}`
+        "x-api-key": settings.apiKey.trim(),
+        "anthropic-version": "2023-06-01",
+        "anthropic-dangerous-direct-browser-access": "true"
       },
       body: JSON.stringify(body)
     },
-    9000
+    10000
   );
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Claude HTTP ${res.status}: ${errText.slice(0, 180)}`);
+  }
+
+  const data = await res.json();
+  const translated = Array.isArray(data?.content)
+    ? data.content
+        .filter((b) => b?.type === "text")
+        .map((b) => b.text || "")
+        .join("")
+    : "";
+  if (!translated) {
+    throw new Error(msg(settings, "Claude 返回内容为空", "Claude returned empty response"));
+  }
+  return cleanTranslation(translated);
+}
+
+function normalizeOpenAIBase(rawBase, provider) {
+  const preset = PROVIDER_PRESETS[provider] || PROVIDER_PRESETS.openai;
+  let base = (rawBase || preset.defaultBaseUrl).trim().replace(/\/+$/, "");
+  if (base.endsWith("/chat/completions")) {
+    base = base.slice(0, -"/chat/completions".length);
+  }
+  if ((provider === "ollama" || provider === "lmstudio") && /^https?:\/\/[^/]+$/i.test(base)) {
+    base = `${base}/v1`;
+  }
+  return base;
+}
+
+async function translateViaOpenAICompatible(text, context, settings) {
+  const preset = PROVIDER_PRESETS[settings.provider] || PROVIDER_PRESETS.openai;
+  const baseUrl = normalizeOpenAIBase(resolveRawBaseUrl(settings), settings.provider);
+  const model = (settings.model || preset.defaultModel).trim();
+  const endpoint = `${baseUrl}/chat/completions`;
+
+  const headers = {
+    "Content-Type": "application/json"
+  };
+  const key = (settings.apiKey || "").trim();
+  if (key) {
+    headers.Authorization = `Bearer ${key}`;
+  }
+  if (settings.provider === "openrouter" || baseUrl.includes("openrouter.ai")) {
+    headers["HTTP-Referer"] = "https://github.com/1924902988hu-del/netflix-subtitles-helper";
+    headers["X-Title"] = "Netflix Subtitles Helper";
+  }
+
+  const messages = [
+    { role: "system", content: buildSystemPrompt(settings) },
+    { role: "user", content: buildUserPrompt(text, context) }
+  ];
+
+  let body = {
+    model,
+    temperature: 0.3,
+    max_tokens: 220,
+    messages
+  };
+
+  let res = await fetchWithTimeout(
+    endpoint,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body)
+    },
+    12000
+  );
+
+  // Compatibility retry for newer reasoning models that require max_completion_tokens or disallow temperature
+  if (res.status === 400) {
+    const errText = await res.text();
+    if (errText.includes("max_completion_tokens") || errText.includes("temperature")) {
+      body = {
+        model,
+        max_completion_tokens: 300,
+        messages
+      };
+      res = await fetchWithTimeout(
+        endpoint,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body)
+        },
+        12000
+      );
+    } else {
+      throw new Error(`API HTTP 400: ${errText.slice(0, 180)}`);
+    }
+  }
 
   if (!res.ok) {
     const errText = await res.text();
@@ -223,33 +510,157 @@ async function translateViaOpenAICompatible(text, context, settings) {
   const data = await res.json();
   const translated = data?.choices?.[0]?.message?.content || "";
   if (!translated) {
-    throw new Error("API 返回内容为空");
+    throw new Error(msg(settings, "模型返回内容为空", "Model returned empty response"));
   }
   return cleanTranslation(translated);
 }
 
-async function translateViaGoogleFree(text) {
-  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t&q=${encodeURIComponent(text)}`;
+async function translateViaGoogleFree(text, settings) {
+  const target = resolveTargetLanguageInfo(settings);
+  const tl = encodeURIComponent(target.googleCode || "zh-CN");
+  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${tl}&dt=t&q=${encodeURIComponent(text)}`;
   const res = await fetchWithTimeout(url, { method: "GET" }, 6000);
   if (!res.ok) {
-    throw new Error(`Google 免费翻译 HTTP ${res.status}`);
+    throw new Error(`Google Translate HTTP ${res.status}`);
   }
   const data = await res.json();
   const parts = Array.isArray(data?.[0]) ? data[0].map((seg) => seg?.[0] || "") : [];
   return cleanTranslation(parts.join(""));
 }
 
+// ---------------- Live Model List Fetching ----------------
+
+async function fetchAvailableModels(settingsInput) {
+  const settings = { ...DEFAULT_SETTINGS, ...(settingsInput || {}) };
+  const provider = settings.provider || "gemini";
+  const preset = PROVIDER_PRESETS[provider] || PROVIDER_PRESETS.custom;
+  const key = (settings.apiKey || "").trim();
+
+  if (provider === "google_free") {
+    return { ok: true, models: ["google-gtx"] };
+  }
+
+  if (preset.requiresKey && !key) {
+    return {
+      ok: false,
+      error: msg(settings, "请先填写 API Key 再拉取模型列表", "Please enter your API Key before fetching models")
+    };
+  }
+
+  try {
+    if (provider === "gemini") {
+      const base = resolveRawBaseUrl(settings).replace(/\/+$/, "");
+      const res = await fetchWithTimeout(`${base}/models?key=${encodeURIComponent(key)}&pageSize=100`, { method: "GET" }, 9000);
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 160)}`);
+      }
+      const data = await res.json();
+      const models = (data?.models || [])
+        .filter((m) => !Array.isArray(m.supportedGenerationMethods) || m.supportedGenerationMethods.includes("generateContent"))
+        .map((m) => String(m.name || "").replace(/^models\//, ""))
+        .filter((id) => id && !NON_CHAT_MODEL_RE.test(id));
+
+      models.sort((a, b) => {
+        const score = (id) =>
+          (id.includes("2.5") ? 40 : id.includes("2.0") ? 25 : 0) +
+          (id.includes("flash") ? 15 : 0) -
+          (id.includes("preview") ? 2 : 0);
+        return score(b) - score(a) || a.localeCompare(b);
+      });
+      return { ok: true, models: Array.from(new Set(models)) };
+    }
+
+    if (provider === "anthropic") {
+      const v1Base = normalizeAnthropicV1Base(resolveRawBaseUrl(settings));
+      const res = await fetchWithTimeout(
+        `${v1Base}/models?limit=100`,
+        {
+          method: "GET",
+          headers: {
+            "x-api-key": key,
+            "anthropic-version": "2023-06-01",
+            "anthropic-dangerous-direct-browser-access": "true"
+          }
+        },
+        9000
+      );
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`Claude HTTP ${res.status}: ${errText.slice(0, 160)}`);
+      }
+      const data = await res.json();
+      const models = (data?.data || []).map((m) => m?.id).filter(Boolean);
+      return { ok: true, models: Array.from(new Set(models)) };
+    }
+
+    // Ollama native /api/tags attempt first (returns exact pulled local models)
+    const baseUrl = normalizeOpenAIBase(resolveRawBaseUrl(settings), provider);
+    if (provider === "ollama") {
+      try {
+        const origin = baseUrl.replace(/\/v1$/i, "");
+        const tagRes = await fetchWithTimeout(`${origin}/api/tags`, { method: "GET" }, 5000);
+        if (tagRes.ok) {
+          const tagData = await tagRes.json();
+          const tagModels = (tagData?.models || []).map((m) => m?.name || m?.model).filter(Boolean);
+          if (tagModels.length > 0) {
+            return { ok: true, models: Array.from(new Set(tagModels)) };
+          }
+        }
+      } catch (_) {
+        // Fall through to /v1/models
+      }
+    }
+
+    // Standard OpenAI-compatible GET /models
+    const headers = {};
+    if (key) {
+      headers.Authorization = `Bearer ${key}`;
+    }
+    const res = await fetchWithTimeout(`${baseUrl}/models`, { method: "GET", headers }, 9000);
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`HTTP ${res.status}: ${errText.slice(0, 160)}`);
+    }
+    const data = await res.json();
+    const list = Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models : Array.isArray(data) ? data : [];
+    const models = list
+      .map((m) => (typeof m === "string" ? m : m?.id || m?.name || ""))
+      .filter((id) => id && !NON_CHAT_MODEL_RE.test(id));
+
+    return { ok: true, models: Array.from(new Set(models)) };
+  } catch (err) {
+    const isLocal = provider === "ollama" || provider === "lmstudio";
+    const fallbackMsg =
+      err?.name === "AbortError"
+        ? msg(settings, "拉取模型超时，请检查网络或接口地址", "Timed out fetching models—check network or Base URL")
+        : isLocal
+          ? msg(
+              settings,
+              `连接本地模型服务失败（请确认 ${preset.label} 已启动并开启局域网/CORS 访问）：${err.message}`,
+              `Could not reach local server (ensure ${preset.label} is running): ${err.message}`
+            )
+          : err.message || String(err);
+    return { ok: false, error: fallbackMsg };
+  }
+}
+
+// ---------------- Main Translation Orchestrator ----------------
+
 async function performTranslation(text, context, settingsOverride = null) {
   const settings = settingsOverride ? { ...DEFAULT_SETTINGS, ...settingsOverride } : await getSettings();
-  const normalized = text.trim();
+  const normalized = (text || "").trim();
   if (!normalized) return { ok: true, translation: "", cached: true };
 
-  // Include provider + model in cache key so changing engines refreshes translations
-  const cacheKey = `${settings.provider}|${settings.model}|${normalized}`;
+  const target = resolveTargetLanguageInfo(settings);
+  const preset = PROVIDER_PRESETS[settings.provider] || PROVIDER_PRESETS.custom;
+  const effectiveModel = (settings.model || preset.defaultModel || "").trim();
+  const cacheKey = `${settings.provider}|${effectiveModel}|${target.code}|${settings.styleHint}|${normalized}`;
+
   if (!settingsOverride) {
     const hit = cacheGet(cacheKey);
     if (hit) {
-      return { ok: true, translation: hit, cached: true, engine: settings.provider };
+      return { ok: true, translation: hit, cached: true, engine: settings.provider, model: effectiveModel };
     }
     if (inflightRequests.has(cacheKey)) {
       return inflightRequests.get(cacheKey);
@@ -261,22 +672,23 @@ async function performTranslation(text, context, settingsOverride = null) {
     try {
       let result = "";
       let usedEngine = settings.provider;
+      const hasKey = Boolean(settings.apiKey && settings.apiKey.trim());
 
       if (settings.provider === "google_free") {
-        result = await translateViaGoogleFree(normalized);
-      } else {
-        if (!settings.apiKey || !settings.apiKey.trim()) {
-          if (settings.fallbackToGoogle && !settingsOverride) {
-            usedEngine = "google_free";
-            result = await translateViaGoogleFree(normalized);
-          } else {
-            throw new Error("请先在插件弹窗中填写 API Key");
-          }
-        } else if (settings.provider === "gemini") {
-          result = await translateViaGemini(normalized, context, settings);
+        result = await translateViaGoogleFree(normalized, settings);
+      } else if (preset.requiresKey && !hasKey) {
+        if (settings.fallbackToGoogle && !settingsOverride) {
+          usedEngine = "google_free";
+          result = await translateViaGoogleFree(normalized, settings);
         } else {
-          result = await translateViaOpenAICompatible(normalized, context, settings);
+          throw new Error(msg(settings, "请先在插件弹窗中填写 API Key", "Please enter an API Key in the extension popup"));
         }
+      } else if (settings.provider === "gemini") {
+        result = await translateViaGemini(normalized, context, settings);
+      } else if (settings.provider === "anthropic") {
+        result = await translateViaAnthropic(normalized, context, settings);
+      } else {
+        result = await translateViaOpenAICompatible(normalized, context, settings);
       }
 
       if (result && !settingsOverride) {
@@ -287,13 +699,14 @@ async function performTranslation(text, context, settingsOverride = null) {
         translation: result,
         cached: false,
         engine: usedEngine,
+        model: effectiveModel,
+        targetName: target.name,
         ms: Date.now() - start
       };
     } catch (err) {
-      // Optional graceful fallback to Google Free during movie playback so subtitles never stay blank
       if (settings.fallbackToGoogle && settings.provider !== "google_free" && !settingsOverride) {
         try {
-          const fb = await translateViaGoogleFree(normalized);
+          const fb = await translateViaGoogleFree(normalized, settings);
           if (fb) {
             cacheSet(cacheKey, fb);
             return {
@@ -301,17 +714,21 @@ async function performTranslation(text, context, settingsOverride = null) {
               translation: fb,
               cached: false,
               engine: "google_free_fallback",
+              model: "google-gtx",
               warning: err.message,
               ms: Date.now() - start
             };
           }
         } catch (_) {
-          // Ignore fallback error and return original error
+          // Return original error below
         }
       }
       return {
         ok: false,
-        error: err?.name === "AbortError" ? "翻译请求超时，请检查网络或接口地址" : err.message || String(err),
+        error:
+          err?.name === "AbortError"
+            ? msg(settings, "翻译请求超时，请检查网络或接口地址", "Translation timed out—check network or Base URL")
+            : err.message || String(err),
         ms: Date.now() - start
       };
     } finally {
@@ -334,9 +751,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message.type === "TEST_TRANSLATION") {
-    const sampleText = message.text || "Are you kidding me? We only have five minutes before they lock the building!";
+    const sampleText =
+      (message.text || "").trim() ||
+      "Are you kidding me? We only have five minutes before they lock the building!";
     const sampleCtx = ["Hurry up, grab the hard drive and move!"];
     performTranslation(sampleText, sampleCtx, message.settings).then(sendResponse);
+    return true;
+  }
+
+  if (message.type === "FETCH_MODELS") {
+    fetchAvailableModels(message.settings).then(sendResponse);
     return true;
   }
 

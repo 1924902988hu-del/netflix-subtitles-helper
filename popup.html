@@ -1,150 +1,234 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Netflix 中文字幕助手</title>
+  <title>Netflix Subtitles Helper</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
   <div class="app">
     <header class="header">
       <div class="brand">
-        <span class="badge">中字</span>
+        <span class="badge">SUB</span>
         <div>
-          <h1>Netflix 中文字幕助手</h1>
-          <p class="sub">看片按 <kbd>Option+T</kbd> 随时开关</p>
+          <h1 data-i18n="appTitle">Netflix 字幕助手</h1>
+          <p class="sub"><span data-i18n="shortcutToggle">看片按</span> <kbd>Alt/Opt+T</kbd> <span data-i18n="shortcutToggle2">随时开关</span></p>
         </div>
       </div>
-      <label class="switch" title="开启或暂停中文字幕">
-        <input type="checkbox" id="enabled" />
-        <span class="slider"></span>
-      </label>
+      <div class="header-right">
+        <button type="button" id="uiLangBtn" class="lang-pill" title="Switch UI Language / 切换界面语言">EN</button>
+        <label class="switch" id="enableSwitchLabel">
+          <input type="checkbox" id="enabled" />
+          <span class="slider"></span>
+        </label>
+      </div>
     </header>
 
     <!-- Mode Switcher -->
     <div class="mode-tabs">
-      <button type="button" class="mode-tab active" data-mode="local">📄 外挂精校字幕（推荐）</button>
-      <button type="button" class="mode-tab" data-mode="ai">🤖 AI 实时翻译</button>
+      <button type="button" class="mode-tab active" data-mode="local" data-i18n="tabLocal">📄 外挂本地字幕 / ZIP</button>
+      <button type="button" class="mode-tab" data-mode="ai" data-i18n="tabAi">🤖 AI 多语实时翻译</button>
     </div>
 
-    <!-- Mode 1: Local Subtitle File -->
+    <!-- Mode 1: Local Subtitle / ZIP Archive -->
     <section class="card" id="panel-local">
-      <div class="section-title">导入网上下载的中文字幕</div>
+      <div class="section-title" data-i18n="localSectionTitle">导入本地字幕文件或 .ZIP 压缩包（免解压）</div>
 
-      <input type="file" id="subFileInput" accept=".srt,.ass,.ssa,.vtt" class="hidden" />
-      <button type="button" id="pickFileBtn" class="btn btn-primary btn-full">
-        📂 选择本地字幕文件（.srt / .ass / .vtt）
+      <input type="file" id="subFileInput" accept=".srt,.ass,.ssa,.vtt,.zip" class="hidden" />
+      <button type="button" id="pickFileBtn" class="btn btn-primary btn-full" data-i18n="pickFileBtn">
+        📂 选择字幕文件或 .zip 压缩包
       </button>
-      <p class="tip-center">💡 更省事：直接把字幕文件<b>拖进 Netflix 电影画面里</b>松手即可！</p>
+      <p class="tip-center" id="dropTipHtml">
+        💡 更省事：直接把字幕或整个 <b>.zip 压缩包</b>拖进 Netflix 画面即可！
+      </p>
 
-      <div id="localStatus" class="local-status">未加载字幕（请先打开 Netflix 电影播放页）</div>
+      <div id="localStatus" class="local-status"></div>
+
+      <!-- ZIP Multi-file quick switcher -->
+      <div id="zipSwitcherBox" class="zip-switcher hidden">
+        <div class="range-header">
+          <span id="zipSwitcherLabel">📦 压缩包内切换字幕</span>
+          <button type="button" id="openScreenPickerBtn" class="link-btn" data-i18n="openScreenPicker">画面弹窗选集</button>
+        </div>
+        <select id="zipEntrySelect"></select>
+      </div>
 
       <div class="offset-box">
         <div class="range-header">
-          <span>⏱ 时间轴微调（对不齐时点这里）</span>
-          <span id="offsetVal" class="offset-val">0.0 秒</span>
+          <span data-i18n="offsetTitle">⏱ 时间轴微调</span>
+          <span id="offsetVal" class="offset-val">0.0s</span>
         </div>
         <div class="offset-btns">
-          <button type="button" class="btn-chip" data-delta="2">提前 2s</button>
-          <button type="button" class="btn-chip" data-delta="0.5">提前 0.5s</button>
-          <button type="button" class="btn-chip btn-chip-reset" data-delta="reset">归零</button>
-          <button type="button" class="btn-chip" data-delta="-0.5">延后 0.5s</button>
-          <button type="button" class="btn-chip" data-delta="-2">延后 2s</button>
+          <button type="button" class="btn-chip" data-delta="2" data-i18n="offsetPlus2">提前 2s</button>
+          <button type="button" class="btn-chip" data-delta="0.5" data-i18n="offsetPlus05">提前 0.5s</button>
+          <button type="button" class="btn-chip btn-chip-reset" data-delta="reset" data-i18n="offsetReset">归零</button>
+          <button type="button" class="btn-chip" data-delta="-0.5" data-i18n="offsetMinus05">延后 0.5s</button>
+          <button type="button" class="btn-chip" data-delta="-2" data-i18n="offsetMinus2">延后 2s</button>
         </div>
-        <p class="tip-small">看片快捷键：按 <kbd>G</kbd> 提前 0.5秒，按 <kbd>H</kbd> 延后 0.5秒（配 <kbd>Shift</kbd> 微调 0.1秒）</p>
+        <p class="tip-small" id="offsetShortcutTip">
+          看片快捷键：<kbd>G</kbd> 提前 0.5s，<kbd>H</kbd> 延后 0.5s（配 <kbd>Shift</kbd> 微调 0.1s）
+        </p>
       </div>
 
       <div class="sites-row">
-        <span class="sites-label">常用字幕站：</span>
-        <a href="https://subhd.tv" target="_blank" class="site-link">SubHD</a>
-        <a href="https://assrt.net" target="_blank" class="site-link">伪射手网</a>
-        <a href="https://zimuku.org" target="_blank" class="site-link">字幕库</a>
-        <button type="button" id="clearLocalBtn" class="link-btn ml-auto hidden">移除字幕</button>
+        <span class="sites-label" data-i18n="sitesLabel">字幕站：</span>
+        <span id="sitesLinksWrap" class="sites-links"></span>
+        <button type="button" id="clearLocalBtn" class="link-btn ml-auto hidden" data-i18n="removeSubBtn">移除字幕</button>
       </div>
     </section>
 
-    <!-- Mode 2: AI Real-Time Translation -->
+    <!-- Mode 2: Multi-Model & Multi-Language Real-Time AI Translation -->
     <section class="card hidden" id="panel-ai">
-      <div class="section-title">找不到现成字幕时 · AI 实时意译</div>
+      <div class="section-title" data-i18n="aiSectionTitle">全模型开放 · 多语种电影级语境实时意译</div>
+
+      <div class="grid-2">
+        <div class="field">
+          <label for="targetLang" data-i18n="targetLangLabel">翻译目标语言</label>
+          <select id="targetLang">
+            <option value="zh-CN">简体中文 (Simplified Chinese)</option>
+            <option value="zh-TW">繁體中文 (Traditional Chinese)</option>
+            <option value="en">English</option>
+            <option value="ja">日本語 (Japanese)</option>
+            <option value="ko">한국어 (Korean)</option>
+            <option value="es">Español (Spanish)</option>
+            <option value="fr">Français (French)</option>
+            <option value="de">Deutsch (German)</option>
+            <option value="pt">Português (Portuguese)</option>
+            <option value="ru">Русский (Russian)</option>
+            <option value="vi">Tiếng Việt (Vietnamese)</option>
+            <option value="th">ไทย (Thai)</option>
+            <option value="ar">العربية (Arabic)</option>
+            <option value="id">Bahasa Indonesia</option>
+            <option value="custom" id="optCustomLang">✍️ 自定义语言...</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="styleHint" data-i18n="styleLabel">台词风格</label>
+          <select id="styleHint">
+            <option value="natural" data-i18n="styleNatural">电影自然口语</option>
+            <option value="concise" data-i18n="styleConcise">简短精炼速读</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="field hidden" id="customLangField">
+        <label for="customTargetLang" data-i18n="customLangLabel">输入目标语言名称</label>
+        <input type="text" id="customTargetLang" placeholder="如：粤语口语 / Italiano / हिन्दी" />
+      </div>
 
       <div class="field">
-        <label for="provider">服务商预设</label>
+        <label for="provider">
+          <span data-i18n="providerLabel">AI 服务商 / 模型来源</span>
+          <button type="button" id="toggleUrlBtn" class="link-btn" data-i18n="toggleUrlBtn">自定义接口地址</button>
+        </label>
         <select id="provider">
-          <option value="gemini">Google Gemini（极速推荐）</option>
-          <option value="deepseek">DeepSeek（中文台词极地道）</option>
-          <option value="openai">OpenAI（GPT-4o-mini）</option>
-          <option value="custom">自定义 OpenAI 兼容接口</option>
-          <option value="google_free">免 Key 免费机翻（临时备用）</option>
+          <optgroup label="☁️ Cloud AI Providers" id="grpCloud">
+            <option value="gemini">Google Gemini</option>
+            <option value="anthropic">Anthropic Claude</option>
+            <option value="openrouter">OpenRouter (All-in-One)</option>
+            <option value="deepseek">DeepSeek</option>
+            <option value="openai">OpenAI</option>
+            <option value="groq">Groq (Ultra-Low Latency)</option>
+            <option value="xai">xAI Grok</option>
+            <option value="siliconflow">SiliconFlow (硅基流动)</option>
+            <option value="qwen">Alibaba Qwen (通义千问)</option>
+          </optgroup>
+          <optgroup label="💻 Local Free Models (No API Key)" id="grpLocal">
+            <option value="ollama">Ollama (Local 127.0.0.1:11434)</option>
+            <option value="lmstudio">LM Studio (Local 127.0.0.1:1234)</option>
+          </optgroup>
+          <optgroup label="🔧 Custom & Free Fallback" id="grpOther">
+            <option value="custom" id="optCustomProvider">Custom OpenAI-Compatible API</option>
+            <option value="google_free" id="optGoogleFree">Google Translate (Free / No Key)</option>
+          </optgroup>
         </select>
       </div>
 
-      <div id="api-fields">
-        <div class="field">
-          <label for="apiKey">API Key <span class="hint">仅存本机浏览器</span></label>
+      <div id="api-fields" class="sub-fields">
+        <div class="field" id="apiKeyField">
+          <label for="apiKey">
+            <span>API Key</span>
+            <span class="hint" id="apiKeyHint">仅存本机浏览器 · 各服务商独立记住</span>
+          </label>
           <div class="key-row">
-            <input type="password" id="apiKey" placeholder="粘贴你的 API Key..." autocomplete="off" />
-            <button type="button" id="toggleKey" class="icon-btn" title="显示/隐藏 Key">👁</button>
+            <input type="password" id="apiKey" placeholder="Paste API Key..." autocomplete="off" />
+            <button type="button" id="toggleKey" class="icon-btn" title="Show/Hide Key">👁</button>
           </div>
         </div>
 
-        <div class="grid-2">
-          <div class="field">
-            <label for="model">模型名称</label>
-            <input type="text" id="model" placeholder="如 gemini-2.5-flash" />
+        <div class="field">
+          <label for="model">
+            <span data-i18n="modelLabel">模型名称（可手填或一键拉取）</span>
+            <span class="hint" id="modelCountHint"></span>
+          </label>
+          <div class="key-row">
+            <input type="text" id="model" list="modelDatalist" placeholder="e.g. gemini-2.5-flash" autocomplete="off" />
+            <datalist id="modelDatalist"></datalist>
+            <button type="button" id="fetchModelsBtn" class="btn-fetch" data-i18n="fetchModelsBtn">🔄 拉取模型</button>
           </div>
-          <div class="field">
-            <label for="styleHint">台词风格</label>
-            <select id="styleHint">
-              <option value="natural">电影口语意译</option>
-              <option value="concise">简短精炼</option>
-            </select>
-          </div>
+          <select id="fetchedModelSelect" class="fetched-select hidden"></select>
         </div>
 
-        <div class="field" id="baseUrlField">
-          <label for="apiBaseUrl">接口地址 (Base URL)</label>
+        <div class="field hidden" id="baseUrlField">
+          <label for="apiBaseUrl" data-i18n="baseUrlLabel">接口地址 (Base URL)</label>
           <input type="text" id="apiBaseUrl" placeholder="https://api.openai.com/v1" />
         </div>
 
         <label class="check-row">
           <input type="checkbox" id="fallbackToGoogle" />
-          <span>AI 超时时自动用免费翻译兜底</span>
+          <span data-i18n="fallbackLabel">AI 超时或报错时自动用免费翻译兜底</span>
         </label>
       </div>
 
-      <div class="actions-row">
-        <button type="button" id="saveBtn" class="btn btn-primary">保存设置</button>
-        <button type="button" id="testBtn" class="btn btn-secondary">测试翻译</button>
+      <!-- Custom line testing & multi-model comparison -->
+      <div class="field test-playground">
+        <label for="sampleInput">
+          <span data-i18n="sampleLabel">🧪 试译台词（切不同模型点试译即可同屏对比）</span>
+          <button type="button" id="clearCompareBtn" class="link-btn hidden" data-i18n="clearCompare">清空对比</button>
+        </label>
+        <input
+          type="text"
+          id="sampleInput"
+          value="Are you kidding me? We only have five minutes before they lock the building!"
+        />
       </div>
+
+      <div class="actions-row">
+        <button type="button" id="saveBtn" class="btn btn-primary" data-i18n="saveBtn">保存设置</button>
+        <button type="button" id="testBtn" class="btn btn-secondary" data-i18n="testBtn">⚡ 试译对比</button>
+      </div>
+
       <div id="statusBox" class="status-box hidden"></div>
+      <div id="compareList" class="compare-list hidden"></div>
     </section>
 
     <!-- Shared Visual Settings -->
     <section class="card">
-      <div class="section-title">字幕外观</div>
+      <div class="section-title" data-i18n="visualSectionTitle">字幕外观</div>
 
       <div class="grid-2">
         <div class="field">
-          <label for="displayMode">显示模式</label>
+          <label for="displayMode" data-i18n="displayModeLabel">显示模式</label>
           <select id="displayMode">
-            <option value="zh_only">仅看中文字幕</option>
-            <option value="bilingual">中英双语对照</option>
+            <option value="zh_only" data-i18n="modeTargetOnly">仅看目标译文</option>
+            <option value="bilingual" data-i18n="modeBilingual">双语上下对照</option>
           </select>
         </div>
         <div class="field">
-          <label>中文字色</label>
+          <label data-i18n="colorLabel">字幕颜色</label>
           <div class="color-picks" id="colorPicks">
-            <button type="button" class="color-dot" data-color="#FFFFFF" style="background:#FFFFFF" title="影院纯白"></button>
-            <button type="button" class="color-dot" data-color="#FFE566" style="background:#FFE566" title="经典暖黄"></button>
-            <button type="button" class="color-dot" data-color="#BAE6FD" style="background:#BAE6FD" title="柔和冰蓝"></button>
+            <button type="button" class="color-dot" data-color="#FFFFFF" style="background:#FFFFFF" title="Pure White"></button>
+            <button type="button" class="color-dot" data-color="#FFE566" style="background:#FFE566" title="Cinema Yellow"></button>
+            <button type="button" class="color-dot" data-color="#BAE6FD" style="background:#BAE6FD" title="Soft Ice Blue"></button>
           </div>
         </div>
       </div>
 
       <div class="field">
         <div class="range-header">
-          <label for="fontSize">中文字号</label>
+          <label for="fontSize" data-i18n="fontSizeLabel">字幕字号</label>
           <span id="fontSizeVal">30px</span>
         </div>
         <input type="range" id="fontSize" min="18" max="46" step="1" />
@@ -152,7 +236,7 @@
 
       <div class="field">
         <div class="range-header">
-          <label for="bottomOffset">字幕距底部高度</label>
+          <label for="bottomOffset" data-i18n="bottomOffsetLabel">字幕距底部高度</label>
           <span id="bottomOffsetVal">10%</span>
         </div>
         <input type="range" id="bottomOffset" min="4" max="26" step="1" />
@@ -160,11 +244,12 @@
     </section>
 
     <footer class="footer">
-      <span>支持全屏播放 · 自动识别 GBK/UTF-8 不乱码</span>
-      <button type="button" id="clearCacheBtn" class="link-btn">清AI缓存</button>
+      <span data-i18n="footerTip">支持全屏 · 自动识别 UTF-8 / GBK · 免解压 ZIP</span>
+      <button type="button" id="clearCacheBtn" class="link-btn" data-i18n="clearCacheBtn">清 AI 缓存</button>
     </footer>
   </div>
 
+  <script src="zip-utils.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>
